@@ -1689,10 +1689,19 @@ impl Panel {
         let (um_ram, um_vram, um_inplace, um_refused) = crate::um::panel_counts();
         let adapter = self.adapter.get_or_insert_with(|| gpu_name(host)).clone();
 
-        let mode_tag = if crate::pipeline::builder_runs() {
-            "xmem RT".to_owned()
-        } else {
-            "xmem".to_owned()
+        let mode_tag = match std::env::var("VICTORY_FSR")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some(p) if !p.is_empty() && p != "0" => format!("xmem FSR4-{p}"),
+            _ => {
+                if crate::pipeline::builder_runs() {
+                    "xmem RT".to_owned()
+                } else {
+                    "xmem".to_owned()
+                }
+            }
         };
         let upscaler = upscaler();
 

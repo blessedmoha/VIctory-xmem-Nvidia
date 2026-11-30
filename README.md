@@ -254,6 +254,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_BVH_BUILDER=1` | Ray tracing on (off by default: ~4-6 fps more without it; a light estimate stands in) |
 | `VICTORY_RENDER_SCALE=0.5` | The title's render scale (2/3 by default): 0.5 is 1280x720 inside 2560x1440, 17-24 % more frames a second with ray tracing off, a slightly softer picture ([nvidia/README.md](nvidia/README.md)) |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
+| `VICTORY_FSR=quality` | FSR 4 (`quality`, `balanced`, `performance`) to the `VICTORY_OUTPUT` size, after `./setup.sh fsr4` |
 | `MUTE=1` | No sound |
 | `VICTORY_UI_PLANE=0` | At `VICTORY_OUTPUT=1920x1080` the interface is drawn on a 3840x2160 plane of its own and scaled over the picture, so it keeps its size (the title lays it out for 4K; without the plane it is twice too large at 1920x1080). `0` turns that off. `VICTORY_UI_PLANE=3840x2160` gives the plane at 2560x1440 too, where the interface is otherwise half again too large |
 | `VICTORY_CORES=fast` | Where the title's threads run. `fast` (default): on a CPU with cores of more than one kind (Intel P and E cores, two-CCD X3D) they are bound to the better cores and the console's own processor masks are dropped; on a uniform CPU the title's masks pass through. `title`: console processors mapped to distinct host cores, where there are at least 14 of the fastest kind. `free`: nothing bound, no mask passed on |

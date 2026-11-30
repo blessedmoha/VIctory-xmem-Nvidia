@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 #[cfg(windows)]
-#[path = "fsr_4k.rs"]
-mod fsr_4k;
+#[path = "fsr.rs"]
+mod fsr;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -57,7 +57,10 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
-    let fsr = fsr_4k::FsrPreset::requested()?;
+    let fsr = fsr::FsrPreset::requested()?;
+    // With FSR the output size is the only resolution switch kept
+    // (VICTORY_OUTPUT; `native` leaves the title's own 3840x2160).
+    let fsr_output = fsr.and_then(|_| victory_loader::resolution::asked_output());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -76,11 +79,12 @@ pub fn run(
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(
             matches!(console, Console::SeriesX),
-            "FSR 4K requires Series X mode"
+            "FSR requires Series X mode"
         );
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
+        let output = fsr_output.map_or([3840, 2160], |(w, h)| [w, h]);
+        fsr::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
-            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            "FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
         // Select the provider before the first lookup builds the import registry.
         victory_hle::modules::fidelityfx::use_host_dir(dir)
@@ -89,7 +93,7 @@ pub fn run(
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
-        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
+        let cache = cfg.cache_subdir(&format!("images/fsr-{}-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
         victory_loader::load(&prepared, &images)?
@@ -285,12 +289,19 @@ pub fn run(
         }
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // VICTORY_UPSCALER; each off without it). FSR's own patch has the
+    // upscaler's sites: only the output size goes with it.
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        match (fsr, fsr_output) {
+            (None, _) => unsafe { victory_loader::resolution::apply_asked(image.base(), size) },
+            (Some(_), Some(output)) => unsafe {
+                victory_loader::resolution::apply_output(image.base(), size, output)
+            },
+            (Some(_), None) => {}
+        }
     }
     // The title's 16-bit range allocator (upstream #466): +0xbc0380 under the
     // allocator's lock, and 0xffff no free node in is_free_node (+0xad52e2).
