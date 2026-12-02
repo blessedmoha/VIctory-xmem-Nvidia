@@ -486,6 +486,8 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         // SAFETY: as above; the SDK may have updated the count.
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::GeneratedFrames, u64::from(count));
     } else {
         g.fail(code);
     }
