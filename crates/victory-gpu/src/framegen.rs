@@ -362,8 +362,33 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 /// inputs feed the next present, which runs after it on the queue.
 pub(crate) fn record(list: &HostList, inputs: Inputs) {
     list.defer_host(move || {
-        *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs.clone());
+        let replaced = SUBMITTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(inputs.clone())
+            .is_some();
+        if replaced {
+            let n = REPLACED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(n, "FidelityFX frame generation: an upscale's inputs replaced before a present took them");
+            }
+        }
     });
+}
+
+static REPLACED: AtomicU64 = AtomicU64::new(0);
+static MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG`: AMD's dispatch flags, 1 tear lines,
+/// 2 reset indicators, 4 debug view, 16 pacing lines.
+fn debug_flags() -> u32 {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        std::env::var("VICTORY_FIDELITYFX_FRAMEGEN_DEBUG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 fn take_inputs() -> Option<Inputs> {
@@ -645,7 +670,7 @@ impl Presentation {
                 description: [0; 8],
                 state: 0,
             },
-            flags: 0,
+            flags: debug_flags(),
             only_generated: false,
             rect: [0, 0, display[0] as i32, display[1] as i32],
             id: self.next_id,
@@ -670,6 +695,16 @@ impl Presentation {
                 .zip(display)
                 .all(|(r, d)| r > 0 && r <= d)
         }) else {
+            if self.armed {
+                let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::warn!(
+                        n,
+                        frame,
+                        "FidelityFX frame generation: a present found no upscale's inputs"
+                    );
+                }
+            }
             self.disable(chain);
             return false;
         };
@@ -716,7 +751,7 @@ impl Presentation {
         let mut prepare = Prepare {
             header: header(PREPARE),
             id: self.next_id,
-            flags: 0,
+            flags: debug_flags(),
             list: list.list.as_raw(),
             render: input.frame.render,
             jitter: input.frame.jitter,
