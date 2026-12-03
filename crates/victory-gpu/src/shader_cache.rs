@@ -116,6 +116,20 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // Switches added since: named only when set, so the shaders
+        // translated before they existed keep their key.
+        for name in [
+            "VICTORY_GLASS_DITHER_OFF",
+            "VICTORY_GLASS_DIRT_OPACITY",
+            "VICTORY_KILL_CONTINUE",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(b'=');
+                bytes.extend_from_slice(value.as_encoded_bytes());
+                bytes.push(0);
+            }
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
