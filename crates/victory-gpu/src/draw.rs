@@ -181,6 +181,27 @@ const BAKE_SOURCE_COUNTS: usize = 9;
 static BAKE_SOURCES: [AtomicU64; BAKE_SOURCE_COUNTS] =
     [const { AtomicU64::new(0) }; BAKE_SOURCE_COUNTS];
 
+fn bake_sources_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BAKE_SOURCES_ONLY"))
+}
+
+/// Keep the broad pass when there is no candidate set or its preparation
+/// couldn't account for every named source.
+fn bake_sources_ready(n: [u64; BAKE_SOURCE_COUNTS]) -> bool {
+    n[1] != 0 && n[8] == 0 && n[1] == n[2] + n[3] + n[4] + n[5] + n[7]
+}
+
+#[cfg(test)]
+#[test]
+fn bake_sources_only_requires_every_candidate_to_be_prepared() {
+    assert!(!bake_sources_ready([1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(bake_sources_ready([1, 4, 1, 1, 0, 1, 0, 1, 0]));
+    assert!(!bake_sources_ready([1, 5, 1, 1, 0, 1, 1, 1, 0]));
+    assert!(!bake_sources_ready([1, 4, 1, 1, 0, 1, 0, 1, 1]));
+    assert!(!bake_sources_ready([1, 5, 1, 1, 0, 1, 0, 1, 0]));
+}
+
 /// The records of its decorations a bake reads ([`State::bake_sources`]),
 /// from the words of a constant buffer of its: the first and the end record
 /// at byte 0x78, if they make a range of at most 256 records.
@@ -3052,7 +3073,9 @@ impl State {
                     n[2] += 1;
                 } else {
                     n[5] += 1;
-                    let _ = host.mirror(index, handle, true);
+                    if host.mirror(index, handle, true).is_none() {
+                        n[8] += 1;
+                    }
                 }
                 continue;
             }
@@ -3137,6 +3160,16 @@ impl State {
             }
         });
         let began = crate::clock::Instant::now();
+        // The exact preparation records uploads on this list, ahead of the
+        // bake. Leave the unrelated queue for the ordinary frame pass.
+        let sources = if budget.is_some() && is_bake && bake_sources_only() {
+            crate::texture::BAKING.set(true);
+            self.bring_bake_sources(list, p, heap, host)
+                .filter(|&n| bake_sources_ready(n))
+        } else {
+            None
+        };
+        let budget = budget.filter(|_| sources.is_none());
         crate::texture::BAKING.set(bake);
         if let Some(budget) = budget {
             let n = EARLY_TEXTURE_PASSES[usize::from(bake)].fetch_add(1, Ordering::Relaxed) + 1;
@@ -3160,7 +3193,7 @@ impl State {
         // Whatever the pass got to: the slots this very draw picks from are
         // what title memory holds.
         crate::texture::BAKING.set(is_bake);
-        if is_bake && let Some(n) = self.bring_bake_sources(list, p, heap, host) {
+        if is_bake && let Some(n) = sources.or_else(|| self.bring_bake_sources(list, p, heap, host)) {
             note_bake_sources(frame, n);
         }
         crate::texture::BAKING.set(false);
