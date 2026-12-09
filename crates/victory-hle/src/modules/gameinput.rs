@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+use victory_core::pad::{PadControl, fallback_key};
+
+pub(super) mod prompts;
 
 #[cfg(windows)]
 pub(super) mod mouse;
@@ -67,20 +70,20 @@ const POLL: Duration = Duration::from_millis(8);
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
+    (fallback_key(PadControl::Menu), MENU),
+    (fallback_key(PadControl::View), VIEW),
+    (fallback_key(PadControl::A), A),
+    (fallback_key(PadControl::B), B),
+    (fallback_key(PadControl::X), X),
+    (fallback_key(PadControl::Y), Y),
+    (fallback_key(PadControl::Up), UP),
+    (fallback_key(PadControl::Down), DOWN),
+    (fallback_key(PadControl::Left), LEFT),
+    (fallback_key(PadControl::Right), RIGHT),
+    (fallback_key(PadControl::LeftShoulder), LEFT_SHOULDER),
+    (fallback_key(PadControl::RightShoulder), RIGHT_SHOULDER),
+    (fallback_key(PadControl::LeftStick), LEFT_STICK),
+    (fallback_key(PadControl::RightStick), RIGHT_STICK),
 ];
 
 /// Opt-in PC-style keyboard bindings for the stand-in gamepad
@@ -1000,12 +1003,24 @@ fn fallback_for(keys: &[KeyState], pc_style: bool) -> PadState {
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: if pc_style { 0.0 } else { on(b'Z') },
-        right_trigger: if pc_style { 0.0 } else { on(b'C') },
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+        left_trigger: if pc_style {
+            0.0
+        } else {
+            on(fallback_key(PadControl::LeftTrigger))
+        },
+        right_trigger: if pc_style {
+            0.0
+        } else {
+            on(fallback_key(PadControl::RightTrigger))
+        },
+        left_x: on(fallback_key(PadControl::LeftStickRight))
+            - on(fallback_key(PadControl::LeftStickLeft)),
+        left_y: on(fallback_key(PadControl::LeftStickUp))
+            - on(fallback_key(PadControl::LeftStickDown)),
+        right_x: on(fallback_key(PadControl::RightStickRight))
+            - on(fallback_key(PadControl::RightStickLeft)),
+        right_y: on(fallback_key(PadControl::RightStickUp))
+            - on(fallback_key(PadControl::RightStickDown)),
     }
 }
 
@@ -1606,6 +1621,11 @@ impl State {
             );
         }
     }
+}
+
+#[cfg(windows)]
+pub(super) fn any_xinput_pad() -> bool {
+    host::any_xinput_connected()
 }
 
 #[cfg(windows)]
@@ -2262,6 +2282,14 @@ mod host {
             right_x: stick(pad.sThumbRX),
             right_y: stick(pad.sThumbRY),
         }
+    }
+
+    pub(super) fn any_xinput_connected() -> bool {
+        (0..PADS as u32).any(|slot| {
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: room for the state.
+            unsafe { XInputGetState(slot, &mut state) == 0 }
+        })
     }
 
     #[derive(Default)]
