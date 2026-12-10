@@ -110,6 +110,18 @@ if [ ! -f /proc/self/fd/1 ] || { [ "$mode" = play ] && [ -n "${AUTO_ENTER:-}" ] 
   exec > >(tee "$log") 2>&1
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
+# The game's memory cap (above): the open world needs about 18 GB inside it
+# (README, known problems). Under less the kernel ends the game about a minute
+# in and the log just stops, so say it before the start (WANT_RAM: another
+# figure, in MiB).
+want=${WANT_RAM:-18432}
+if [ "$mode" = play ] && (( cap < want )); then
+  echo "warning: the game may use $cap MiB of memory ($avail MiB free now, less KEEP_FREE=${KEEP_FREE:-8192}); the open world needs about $want."
+  echo "         With less the kernel ends the game about a minute in. Close programs, or set KEEP_FREE lower in run.conf."
+  echo "         Holding the most now: $(ps -eo rss=,comm= --sort=-rss 2>/dev/null |
+    awk '{r = $1; $1 = ""; sub(/^ +/, ""); a[$0] += r} END {for (k in a) printf "%d\t%s\n", a[k] / 1024, k}' |
+    sort -rn | head -4 | awk -F'\t' '{printf "%s%s %d MiB", (NR > 1 ? ", " : ""), $2, $1} END {print ""}')"
+fi
 # What the machine lacks, in short (run.sh doctor: everything); it does not
 # stop the run.
 if [ "$mode" = play ]; then
@@ -137,5 +149,28 @@ case "$mode" in
     if [ -n "${WARM_LIMIT:-}" ]; then args+=(--limit "$WARM_LIMIT"); fi;;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
-exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+unit=um-$mode-$$
+started=$(date '+%Y-%m-%d %H:%M:%S')
+# Not exec'd: this script stays, to say why the run ended where the run itself
+# cannot (below). The run is its foreground child: Ctrl+C and a closed
+# terminal reach it as before (they go to the whole process group). A signal
+# sent to this script alone no longer ends the run; from elsewhere,
+# `systemctl --user stop um-play-<this script's pid>.scope` does.
+systemd-run --user --scope --collect -q --unit "$unit" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+code=$?
+# A run that passes its memory cap is ended by the kernel with no message of
+# its own: the log stops, the shell says "Terminated" at most (2026-12-10: a
+# cap of 13.5 GB with 21.5 GB free, twice, each about a minute after the game
+# opened). The user's service manager notes it for the unit: say it here, with
+# what to change.
+if (( code != 0 )) && command -v journalctl >/dev/null; then
+  if (( code == 137 || code == 143 )); then sleep 1; fi
+  if journalctl --user -q --no-pager --since "$started" 2>/dev/null | grep -F "$unit.scope" | grep -q -i -E 'OOM killer|oom-kill'; then
+    echo "The kernel ended this run for memory: it passed its cap of $cap MiB ($avail MiB were free at the start, less KEEP_FREE=${KEEP_FREE:-8192})."
+    if [ "$mode" = play ]; then
+      echo "The open world needs about $want MiB inside the cap: close programs before the start, or set KEEP_FREE lower in run.conf (README, known problems)."
+    fi
+  fi
+fi
+exit "$code"
