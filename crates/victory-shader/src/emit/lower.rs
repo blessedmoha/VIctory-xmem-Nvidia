@@ -5876,22 +5876,15 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, zeros, signed, r)
     }
 
-    /// `a * b + c` with one rounding, as the console's fused instruction
-    /// gives it. Marked precise: without it this driver computes the product
-    /// rounded and then the sum (`Module::mark_precise`; on the card
-    /// `v_mad_legacy_f32` gave 0 where the fused result is 0xa8800000, the
-    /// test `legacy_multiply_adds_fuse_their_product_and_flush_their_sources`).
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
-        let r = self.s.op(
+        self.s.op(
             self.cur,
             "tertiary.f32",
             Attr::ReadNone,
             self.s.t.f32,
             46,
             &[a, b, c],
-        );
-        self.s.m.mark_precise(r);
-        r
+        )
     }
 
     /// `f` as an f16 in the low bits by the host's own conversion (`legacyF32ToF16`, which
