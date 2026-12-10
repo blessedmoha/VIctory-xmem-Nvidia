@@ -1,0 +1,85 @@
+# Upstream sync
+
+This fork continues [CrumbleCode/VIctory-xmem-Nvidia](https://github.com/CrumbleCode/VIctory-xmem-Nvidia)
+(archived 2026-12-08 at `119e4d4`) and takes fixes from
+[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem), the AMD original.
+
+- Last upstream commit examined: `7ea84bb` (2026-12-10)
+- The fork's code is closest to upstream `cd811c1` (2026-11-29). Upstream has 730 non-merge commits since then.
+
+## How a commit comes over
+
+1. Only commits that do not touch `patches/mesa.patch` or `crates/victory-gpu/src/um*` are tried: those are the
+   AMD driver side, which `nvidia/um-layer` replaces here.
+2. `git cherry-pick -x <upstream commit>`. A conflict in a file this fork does not have (upstream's docs, launcher,
+   `.claude`) is resolved by leaving the file out. A conflict in code means the commit builds on work this fork does
+   not have: it is skipped, not forced.
+3. A pick that only adds a piece of a script this fork never calls is dropped.
+4. The tree must pass `./build.sh check --all-targets`, and `check --tests` for `victory-gpu`, `victory-shader` and
+   `victory-hle`. A pick that breaks it is dropped.
+5. A pick that changes what the shader translator makes bumps `TRANSLATOR_VERSION`
+   (`crates/victory-shader/src/lib.rs`).
+
+Passing these checks means the code compiles. It does not mean a change was seen working in the game: that is
+said per row below.
+
+## Taken (2026-12-10)
+
+| Upstream | Subject | Seen in the game here |
+|---|---|---|
+| 7bfa6cd | fix(panel): show full HUD text, add hardware line and F3 move/resize | no |
+| 8c4dd60 | fix(pipeline): keep the shader cache key while the glass switches are unset | no |
+| 07f003f | fix(hle): the upscaler keeps the title's allocator | no |
+| 06a35d9 | fix(victory-pe): gate the tests that need a PE32+ test binary | not a game change |
+| c7304a9 | fix(config): stop pointing native-key edits at a Controls.cmd that does not exist | not a game change |
+| 9c4ad8b | fix(gpu): read VICTORY_WALLS_TRACE by the level grammar the loader uses | no |
+| d4231e2 | fix(gpu): count the views an aliased open actually cleared | no |
+| 659ba74 | fix(translate): keep the other two shader dumps out of the repo | not a game change |
+| 16e087b | fix(replay): number the capture's present PNGs from one, as the comparator reads them | not a game change |
+| 6eb86e8 | fix(replay): do not panic dumping a shader the capture never stored | not a game change |
+| 99bce44 | fix(loader): guard stack unwinds against corrupt frames and faults | no |
+| 9aa399c | fix(install): prevent nested VIctory checkouts (#883) | not a game change |
+| f5b8329 | fix(gpu): let the device-loss report see long live allocations | no |
+| b98efa9 | fix(dstorage): restore corrupt-source diagnostics | no |
+| a0961e9 | Fix: Publish the chunk flag after each descriptor mark | no |
+| 554b0da | fix(hle): handle missing Wine WSAConnectByList export | no |
+| b8d4653 | fix(hle): handle missing Wine GetAddrInfoExA export | no |
+| 3496428 | draw: limit pre-bake work to prepared texture sources | no |
+| 23fac88 | draw: require complete discovery before skipping pre-bake work | no |
+| e0192a4 | fix(draw): resolve decoration bake source slots through title view heap | no |
+| 78abbf2 | gameinput: enable VICTORY_ONE_PAD by default as documented | no |
+| 7d0d5bc | fix(shader): a fused multiply-add is rounded once | no |
+| 4daa8a8 | fix(launcher,shader): track VICTORY_SHADER_SOURCE_HASH in readiness and fix build.rs (the build.rs part) | not a game change |
+
+Own commit: `TRANSLATOR_VERSION` 8 to 9, for 7d0d5bc. This build makes its shader translations and its pipelines
+again (`./run.sh shaders`, then the pipelines before the first `play`).
+
+Notes on three of them:
+
+- **e0192a4** with 3496428 and 23fac88 before it: the play log line `a decoration bake's sources were not what title
+  memory holds ... failed=N` comes from the code these change.
+- **78abbf2**: the comment in `gameinput.rs` said `VICTORY_ONE_PAD` was on by default, the code turned it on only
+  for `=1`. With it off the title keeps the stand-in pad it started with. This may be issue #14 of the archived
+  repository (a DualSense Wine sees and the game does not); nobody has confirmed that.
+- **7d0d5bc**: resolved by hand (this fork has no `pure_loads`; only the `dx.precise` part was taken). The
+  `dx.precise` kind is number 14 after the fourteen kinds the module declares, as in upstream. Its test,
+  `legacy_multiply_adds_fuse_their_product_and_flush_their_sources`, is in the tree and has **not** been run on an
+  NVIDIA card yet. Whether it changes the pursed lips on driver 620 (issue #15 of the archived repository) is a guess
+  to check, nothing more.
+
+## Not taken
+
+- 82 upstream `fix` commits conflict in code. The ones looked at (`a4e09a4`, `baefc95`, `15f367e`, `49f0339`,
+  `7554f0d`, `2ab8b83`, `3046d44`) repair features this fork does not have, so the bug they fix is not in this tree.
+- The three anti-flicker commits (`fb21a48`, `71cb901`, `7ad9cfe`, about 4,000 lines over the renderer and the
+  translator) build on dozens of upstream commits this fork lacks. They need the work under them first.
+- 78 commits change the RADV patch or `um`. Each needs an equivalent in `nvidia/um-layer` or does not apply
+  (the L2, PFP and GFX11/12 barrier work is AMD hardware only).
+- Upstream's `tools/sdk.sh`, `tools/test-sdk.sh`, `tools/audio-preflight.sh` and launcher tests: this fork's
+  scripts do not call them.
+
+## Open problems carried over from the archived repository
+
+- Flickering menus, black or garbled world (its issue #1): see "known problems" in the README (PCIe No Snoop).
+- Pursed lips on driver 620 (its issue #15): cause not found. Workaround there: `VICTORY_LEAVE_OUT=7de0f9db96ddd295`.
+- DLSS frame generation (its issue #2) is a feature request, not started.

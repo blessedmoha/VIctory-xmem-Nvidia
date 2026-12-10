@@ -8,6 +8,17 @@ it, so nothing is copied back and forth every frame.
 
 No game files in here. Bring your own dump.
 
+> **This is a continuation of [CrumbleCode/VIctory-xmem-Nvidia](https://github.com/CrumbleCode/VIctory-xmem-Nvidia)**,
+> which was archived on 2026-12-08. The NVIDIA layer and everything below are CrumbleCode's work, built on
+> lobomfz's VIctory-xmem; both are GPL-3.0, as is this.
+>
+> What is new here: fixes taken from upstream VIctory-xmem, listed one by one in
+> [`nvidia/UPSTREAM-SYNC.md`](nvidia/UPSTREAM-SYNC.md) with what was skipped and why.
+>
+> **State, 2026-12-10:** the tree compiles (`./build.sh check --all-targets`). The changes taken so far have
+> **not been run in the game yet**, and the GPU tests have not been run. If you need the last state CrumbleCode
+> measured, use commit `119e4d4`. This build makes its shader translations and pipelines again.
+
 ## How it gets past the memory wall
 
 The console has one memory; a PC has two, with PCIe in between. Almost every
