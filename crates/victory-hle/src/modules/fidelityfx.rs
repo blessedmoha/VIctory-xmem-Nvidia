@@ -50,6 +50,9 @@ const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
 const GET_RENDER_RESOLUTION: u64 = 0x1_0003;
+const GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
+const GET_JITTER_OFFSET: u64 = 0x1_0005;
+const GPU_MEMORY_USAGE: u64 = 0x1_0008;
 const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
 
 #[repr(C)]
@@ -185,6 +188,9 @@ struct Context {
     // The FFX API requires pointers in the creation descriptor to remain
     // live through destroy, including our replacement backend.
     creation: CreateChain,
+    /// Run by DLSS (`VICTORY_DLSS`), not by the FidelityFX provider: the
+    /// title's slot then holds a token of ours ([`dlss_token`]).
+    dlss: Option<victory_gpu::dlss::Upscaler>,
 }
 
 struct CreateChain {
@@ -436,6 +442,42 @@ extern "C" fn ffxCreateContext(
         id: host.provider_id,
     });
     backend.header.next = &raw mut requested.header;
+    if victory_gpu::dlss::asked() {
+        match victory_gpu::dlss::prepare() {
+            Ok(line) => once!(info, ngx = %line, "DLSS: ready; it upscales in place of FidelityFX"),
+            Err(why) => once!(
+                warn,
+                %why,
+                "DLSS was asked for (VICTORY_DLSS) and is not used; FidelityFX upscales"
+            ),
+        }
+        if victory_gpu::dlss::ready() {
+            let token = dlss_token();
+            // SAFETY: the title's slot for its context.
+            unsafe { *context = token as *mut c_void };
+            tracing::info!(
+                render = ?upscale.max_render,
+                output = ?upscale.max_output,
+                flags = format_args!("{:#x}", upscale.flags),
+                "DLSS: upscaler context for the title"
+            );
+            let dlss = victory_gpu::dlss::Upscaler::new(upscale.flags, upscale.max_render);
+            CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                token,
+                Arc::new(Context {
+                    live: Mutex::new(true),
+                    first_dispatch: std::sync::Once::new(),
+                    creation: CreateChain {
+                        description: upscale,
+                        _backend: backend,
+                        _version: requested,
+                    },
+                    dlss: Some(dlss),
+                }),
+            );
+            return OK;
+        }
+    }
     // SAFETY: a PC chain; the title's later descriptions live for the call.
     let code = unsafe { (host.create)(context, &mut upscale.header, null()) };
     if code != OK {
@@ -489,9 +531,31 @@ extern "C" fn ffxCreateContext(
                 _backend: backend,
                 _version: requested,
             },
+            dlss: None,
         }),
     );
     OK
+}
+
+/// A value for the title's context slot that names a DLSS context: an
+/// allocation of ours, so it is no address the FidelityFX provider gave.
+fn dlss_token() -> usize {
+    Box::into_raw(Box::new(0u64)) as usize
+}
+
+/// The DLSS context the title's slot names, if it is one.
+fn dlss_context(context: *mut *mut c_void) -> Option<Arc<Context>> {
+    if context.is_null() {
+        return None;
+    }
+    // SAFETY: the title's slot.
+    let handle = unsafe { *context } as usize;
+    CONTEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .filter(|c| c.dlss.is_some())
+        .cloned()
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_void) -> u32 {
@@ -516,6 +580,21 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_voi
     // The guest releases a context after submitting its frames. The host
     // may still be executing their lists, even after guest Execute returns.
     victory_gpu::external::finish_submitted();
+    if ctx.dlss.is_some() {
+        *live = false;
+        CONTEXTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle);
+        // SAFETY: the token `dlss_token` made, freed once (`live` was true);
+        // the title's slot is cleared as the provider clears it.
+        unsafe {
+            drop(Box::from_raw(handle as *mut u64));
+            *context = null_mut();
+        }
+        // The features go with the last share of `ctx`, after the lists ran.
+        return OK;
+    }
     let code = unsafe { (host.destroy)(context, null()) };
     if code == OK {
         *live = false;
@@ -533,6 +612,10 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_voi
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if dlss_context(context).is_some() {
+        // Key-value settings and message callbacks of FidelityFX's: DLSS has none.
+        return OK;
+    }
     // SAFETY: the title passes its context and descriptions.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
@@ -547,6 +630,9 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: the title passes a description.
     let kind = unsafe { (*desc).kind };
+    if dlss_context(context).is_some() {
+        return dlss_query(kind, desc.cast::<u8>().cast_const());
+    }
     // Substitute the native device; the SDK returns values through the
     // title's original output pointers in both request structures.
     if kind == GET_VERSIONS {
@@ -635,8 +721,9 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         return PARAMETER;
     };
     let list = dispatch.list.cast::<Object>().cast_const();
-    victory_gpu::external::record(list, |list| {
-        record_dispatch(list, host, context, &ctx, &mut dispatch, output_size)
+    victory_gpu::external::record(list, |list| match &ctx.dlss {
+        Some(dlss) => record_dlss(list, dlss, &ctx, &dispatch, output_size),
+        None => record_dispatch(list, host, context, &ctx, &mut dispatch, output_size),
     })
     .unwrap_or_else(|| {
         once!(
@@ -735,6 +822,204 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// A query on a DLSS context, answered as the FidelityFX upscaler answers
+/// it (`ffx_upscale.h`; after larp's `dlss.rs`): the jitter sequence is
+/// FSR's, which DLSS takes as well, and DLSS's memory is in no pool of
+/// FidelityFX's.
+fn dlss_query(kind: u64, desc: *const u8) -> u32 {
+    // SAFETY (all reads below): a field of the description the title passed,
+    // by the layout of `ffx_upscale.h`.
+    fn read<T: Copy>(desc: *const u8, offset: usize) -> T {
+        unsafe { desc.add(offset).cast::<T>().read_unaligned() }
+    }
+    match kind {
+        GET_JITTER_PHASE_COUNT => {
+            let render: u32 = read(desc, 0x10);
+            let display: u32 = read(desc, 0x14);
+            let out: *mut i32 = read(desc, 0x18);
+            if render == 0 || out.is_null() {
+                return PARAMETER;
+            }
+            // SAFETY: the title's out pointer.
+            unsafe { out.write(victory_gpu::dlss::phase_count(render, display)) };
+            OK
+        }
+        GET_JITTER_OFFSET => {
+            let index: i32 = read(desc, 0x10);
+            let count: i32 = read(desc, 0x14);
+            let (x, y): (*mut f32, *mut f32) = (read(desc, 0x18), read(desc, 0x20));
+            if count <= 0 || x.is_null() || y.is_null() {
+                return PARAMETER;
+            }
+            let (jx, jy) = victory_gpu::dlss::jitter_offset(index, count);
+            // SAFETY: the title's out pointers.
+            unsafe {
+                x.write(jx);
+                y.write(jy);
+            }
+            OK
+        }
+        GET_RENDER_RESOLUTION => {
+            let display: [u32; 2] = [read(desc, 0x10), read(desc, 0x14)];
+            let mode: u32 = read(desc, 0x18);
+            let (w, h): (*mut u32, *mut u32) = (read(desc, 0x20), read(desc, 0x28));
+            if w.is_null() || h.is_null() {
+                return PARAMETER;
+            }
+            let [rw, rh] = render_for_quality(display, mode);
+            // SAFETY: the title's out pointers.
+            unsafe {
+                w.write(rw);
+                h.write(rh);
+            }
+            OK
+        }
+        GPU_MEMORY_USAGE | MEMORY_USAGE_WITH_DEVICE => {
+            let out: *mut u64 = if kind == GPU_MEMORY_USAGE {
+                read(desc, 0x10)
+            } else {
+                // SAFETY: a memory query, by its type.
+                unsafe { (*desc.cast::<MemoryUsageWithDevice>()).usage.cast() }
+            };
+            if out.is_null() {
+                return PARAMETER;
+            }
+            // SAFETY: `FfxApiEffectMemoryUsage`: total, aliasable.
+            unsafe {
+                out.write_unaligned(0);
+                out.add(1).write_unaligned(0);
+            }
+            OK
+        }
+        other => {
+            once!(
+                warn,
+                kind = format_args!("{other:#x}"),
+                "DLSS: a FidelityFX query of a kind not answered"
+            );
+            UNKNOWN_TYPE
+        }
+    }
+}
+
+/// The render size FidelityFX gives a quality mode
+/// (`ffxFsr3UpscalerGetRenderResolutionFromQualityMode`): native, quality
+/// 1.5, balanced 1.7, performance 2, ultra performance 3.
+fn render_for_quality(display: [u32; 2], mode: u32) -> [u32; 2] {
+    let ratio = match mode {
+        0 => 1.0f32,
+        1 => 1.5,
+        2 => 1.7,
+        3 => 2.0,
+        4 => 3.0,
+        _ => 1.0,
+    };
+    [
+        (display[0] as f32 / ratio) as u32,
+        (display[1] as f32 / ratio) as u32,
+    ]
+}
+
+/// One upscaling by DLSS: the title's colour, depth, motion vectors and
+/// exposure as shader inputs, its output for unordered access, evaluated
+/// where the title's list stands.
+fn record_dlss(
+    list: &victory_gpu::external::Recording<'_>,
+    dlss: &victory_gpu::dlss::Upscaler,
+    ctx: &Context,
+    dispatch: &DispatchUpscale,
+    output_size: [u32; 2],
+) -> u32 {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let flags = ctx.creation.description.flags;
+    // Colour, depth, motion vectors, exposure (optional), output.
+    let mut textures: [Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>; 7] =
+        Default::default();
+    for index in [0usize, 1, 2, 3, 6] {
+        let r = &dispatch.resources[index];
+        if r.resource.is_null() {
+            continue;
+        }
+        let title = r.resource.cast::<Object>();
+        if index < 6 && list.prepare_input(title).is_none() {
+            once!(
+                warn,
+                index,
+                "DLSS: an input could not be prepared on the title's list; the upscaling did not run"
+            );
+            return PARAMETER;
+        }
+        let state = if index == 6 {
+            UNORDERED_ACCESS
+        } else {
+            NON_PIXEL_SHADER_RESOURCE
+        };
+        let Some((texture, _)) = list.texture(title, state) else {
+            once!(
+                warn,
+                index,
+                "DLSS: a resource has no host texture; the upscaling did not run"
+            );
+            return PARAMETER;
+        };
+        // SAFETY: a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        let needed = minimum_extent(index, flags, dispatch.render_size, output_size);
+        if desc.Width < u64::from(needed[0]) || desc.Height < needed[1] {
+            once!(
+                warn,
+                index,
+                ?needed,
+                width = desc.Width,
+                height = desc.Height,
+                "DLSS: a resource cannot cover the dispatch's rectangle; the upscaling did not run"
+            );
+            return PARAMETER;
+        }
+        textures[index] = Some(texture);
+    }
+    let (Some(color), Some(depth), Some(motion), Some(out)) =
+        (&textures[0], &textures[1], &textures[2], &textures[6])
+    else {
+        return PARAMETER;
+    };
+    let f = |i: usize| f32::from_bits(dispatch.settings[i]);
+    let taken = dlss.evaluate(
+        list.commands(),
+        &victory_gpu::dlss::Evaluation {
+            color,
+            depth,
+            motion_vectors: motion,
+            exposure: textures[3].as_ref(),
+            output: out,
+            jitter: dispatch.jitter,
+            motion_scale: dispatch.motion_scale,
+            render: dispatch.render_size,
+            upscale: output_size,
+            frame_ms: f(2),
+            pre_exposure: f(3),
+            reset: dispatch.settings[4] & 0xff != 0,
+        },
+    );
+    if !taken {
+        return 1; // FFX_API_RETURN_ERROR
+    }
+    victory_gpu::external::output_written(dispatch.resources[6].resource.cast::<Object>());
+    list.frame_generation_inputs(
+        dispatch.resources[1].resource.cast::<Object>(),
+        dispatch.resources[2].resource.cast::<Object>(),
+        frame_inputs(dispatch, flags),
+    );
+    ctx.first_dispatch.call_once(|| {
+        tracing::info!(render = ?dispatch.render_size, output = ?output_size,
+            jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+            exposure_given = textures[3].is_some(),
+            "DLSS recorded the title's temporal dispatch");
+    });
+    OK
 }
 
 fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {

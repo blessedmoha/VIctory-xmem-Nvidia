@@ -78,6 +78,15 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# DLSS (VICTORY_DLSS=quality|balanced|performance, nvidia/DLSS.md): NGX's core
+# and NVAPI are in the prefix after `setup.sh dlss`; DLSS_DIR is the folder
+# with the user's nvngx_dlss.dll.
+if [ -n "${VICTORY_DLSS:-}" ] && [ "$VICTORY_DLSS" != 0 ]; then
+  if [ ! -f "$WINEPREFIX/drive_c/windows/system32/_nvngx.dll" ]; then echo "DLSS: run $root/setup.sh dlss first"; exit 1; fi
+  if [ ! -f "${DLSS_DIR:-}/nvngx_dlss.dll" ]; then echo "DLSS: write DLSS_DIR=/folder/with/nvngx_dlss.dll in $root/run.conf"; exit 1; fi
+  export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;nvapi64,nvngx,_nvngx=n" DXVK_ENABLE_NVAPI=1
+  export VICTORY_DLSS_DIR=$(win "$DLSS_DIR")
+fi
 # VICTORY_UM_LAYER_DISABLE=1: without NVIDIA's layer (unified memory then
 # falls back to copies). The layer is named in VK_INSTANCE_LAYERS, and the
 # loader keeps a layer named there whatever its disable_environment says.

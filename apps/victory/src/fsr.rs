@@ -15,9 +15,25 @@ pub(super) enum FsrPreset {
 }
 
 impl FsrPreset {
+    /// `VICTORY_FSR`, else the preset `VICTORY_DLSS` names: DLSS answers the
+    /// same upscaler calls of the title (`victory_gpu::dlss`), so it needs
+    /// the same profile. `VICTORY_DLSS=1` is quality.
     pub(super) fn requested() -> Result<Option<Self>> {
         match std::env::var("VICTORY_FSR") {
-            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotPresent) => match std::env::var("VICTORY_DLSS") {
+                Ok(name) if !matches!(name.trim(), "" | "0") => {
+                    let name = name.trim().to_ascii_lowercase();
+                    if matches!(name.as_str(), "1" | "on") {
+                        return Ok(Some(Self::Quality));
+                    }
+                    Self::from_name(&name).map(Some).with_context(|| {
+                        format!(
+                            "VICTORY_DLSS={name}: expected quality, balanced, performance, 1 or 0"
+                        )
+                    })
+                }
+                _ => Ok(None),
+            },
             Ok(name) if name == "0" => Ok(None),
             Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
                 .map(Some)

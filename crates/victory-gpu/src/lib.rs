@@ -36,6 +36,7 @@ pub mod device;
 mod draw;
 pub(crate) mod dxgi;
 #[cfg(windows)]
+pub mod dlss;
 pub mod external;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;

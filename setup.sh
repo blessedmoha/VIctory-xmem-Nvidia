@@ -319,6 +319,22 @@ step_fsr4() {
   if [ -d "$sys" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
 }
 
+# DLSS (VICTORY_DLSS, nvidia/DLSS.md): NGX's core from the installed NVIDIA
+# driver and NVAPI from Proton, into the prefix. Nothing of NVIDIA's is
+# fetched or kept in this repository; the model (nvngx_dlss.dll) is the
+# user's own copy, named by DLSS_DIR in run.conf.
+step_dlss() {
+  local ngx= dir nvapi=${PROTON:+$PROTON/files/lib/wine/nvapi/x86_64-windows/nvapi64.dll}
+  for dir in /usr/lib/nvidia/wine /usr/lib64/nvidia/wine /usr/lib/x86_64-linux-gnu/nvidia/wine /usr/lib64/nvidia/wine /usr/lib/wine/nvidia; do
+    if [ -f "$dir/_nvngx.dll" ] && [ -f "$dir/nvngx.dll" ]; then ngx=$dir; break; fi
+  done
+  if [ -z "$ngx" ]; then echo "_nvngx.dll and nvngx.dll come with the NVIDIA driver (nvidia-utils): none found under /usr/lib*/nvidia/wine"; exit 1; fi
+  if [ ! -f "$nvapi" ]; then echo "nvapi64.dll comes from proton: point at one with PROTON=/path/to/proton"; exit 1; fi
+  if [ ! -d "$sys" ]; then echo "no prefix yet: run $root/setup.sh prefix"; exit 1; fi
+  install -m 644 "$ngx/_nvngx.dll" "$ngx/nvngx.dll" "$nvapi" "$sys/"
+  echo "DLSS: NGX core from $ngx and nvapi64.dll from $nvapi are in the prefix"
+}
+
 mkdir -p "$deps"
 export PATH=$deps/venv/bin:$PATH
 step_tools
@@ -331,7 +347,7 @@ if (( $# == 0 )); then
 fi
 for step in "$@"; do
   case "$step" in
-    sdk|dlls|mesa|vkd3d|layer|wine|prefix|victory|fsr4) "step_$step";;
-    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|layer|wine|prefix|victory|fsr4]..."; exit 1;;
+    sdk|dlls|mesa|vkd3d|layer|wine|prefix|victory|fsr4|dlss) "step_$step";;
+    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|layer|wine|prefix|victory|fsr4|dlss]..."; exit 1;;
   esac
 done
