@@ -1379,6 +1379,8 @@ impl Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
         std::thread::spawn(move || {
+            #[cfg(windows)]
+            super::placement::title_thread();
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();

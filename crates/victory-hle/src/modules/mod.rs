@@ -30,6 +30,8 @@ pub mod lifecycle;
 pub(crate) mod media;
 #[cfg(windows)]
 pub(crate) mod net;
+#[cfg(windows)]
+pub mod placement;
 pub(crate) mod rpcrt4;
 pub(crate) mod speech;
 pub(crate) mod storage;
@@ -71,6 +73,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(lifecycle::module());
     #[cfg(windows)]
     all.push(net::module());
+    #[cfg(windows)]
+    all.push(placement::module());
     all.push(rpcrt4::module());
     #[cfg(windows)]
     all.push(xmem::module());
