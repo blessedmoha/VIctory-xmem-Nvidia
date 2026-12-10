@@ -390,8 +390,14 @@ pub fn asked() -> bool {
 /// parameter maps' layout. Ok: the line to print; Err: why DLSS is not used.
 /// Later calls give the first answer.
 pub fn prepare() -> Result<String, String> {
-    static DONE: OnceLock<Result<String, String>> = OnceLock::new();
     DONE.get_or_init(prepare_once).clone()
+}
+
+static DONE: OnceLock<Result<String, String>> = OnceLock::new();
+
+/// Whether [`prepare`] ran and DLSS is not used (FidelityFX upscales).
+pub fn refused() -> bool {
+    DONE.get().is_some_and(Result::is_err)
 }
 
 /// Whether [`prepare`] made DLSS ready.
