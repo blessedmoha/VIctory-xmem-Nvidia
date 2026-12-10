@@ -109,6 +109,7 @@ enum Style {
 }
 
 impl Style {
+    #[cfg(test)]
     fn parse(value: &str) -> Option<Self> {
         Self::parse_for(value, KeyLayout::Fallback)
     }
