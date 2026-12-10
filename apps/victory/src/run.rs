@@ -332,6 +332,8 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
+    #[cfg(windows)]
+    victory_hle::modules::placement::start();
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     #[cfg(windows)]
@@ -351,6 +353,11 @@ pub fn run(
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
     // SAFETY: imports are bound; from here on we run title code.
+    #[cfg(windows)]
+    let main = unsafe {
+        Arc::new(image).spawn_main_with(dlls, victory_hle::modules::placement::title_thread)?
+    };
+    #[cfg(not(windows))]
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
         .join()
