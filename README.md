@@ -258,6 +258,9 @@ Settings go after the mode, or in `run.conf`:
 
 The NVIDIA settings are in [nvidia/README.md](nvidia/README.md#settings).
 
+The keyboard layout (which key does what on foot, in vehicles and in menus), the mouse and controllers, and how
+to set your own keys: [nvidia/CONTROLS.md](nvidia/CONTROLS.md).
+
 ## Patches
 
 `patches/` holds what changes in vkd3d-proton and Wine (and Mesa, for the AMD
