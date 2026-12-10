@@ -92,6 +92,49 @@ Keys, mouse buttons and the wheel go to the title's own keyboard actions, and mo
 | `Tab`, `G`, `H` | The menu's extra option |
 | `Delete` | Delete |
 
+## Key prompts on screen (`VICTORY_PROMPTS`)
+
+The title draws its button prompts ("press A") from one small icon movie, the same for every input device, and
+on its own it shows Xbox buttons. `VICTORY_PROMPTS` in `run.conf` redraws that movie as the game loads it:
+
+| Value | Prompts show |
+|---|---|
+| not set, or `xbox` | Xbox buttons, as the title has them (nothing is changed) |
+| `keyboard` (`keys`, `kbm`) | Key caps |
+| `playstation` (`ps`, `ps4`, `ps5`) | PlayStation symbols |
+| `auto` | PlayStation symbols with `VICTORY_DUALSENSE=1` or `VICTORY_DUALSHOCK=1`; Xbox buttons when a controller is connected at that moment; key caps otherwise (with native input or the PC-style controls on) |
+
+The choice is made once, when the movie loads at the start. The play log says what happened:
+`dstorage: redrew button prompts`, or a warning with the reason when it could not.
+
+A prompt belongs to a **controller button**, and the key cap drawn for it is fixed:
+
+| Button | Key cap with native keys (the default) | Key cap with the PC-style stand-in |
+|---|---|---|
+| A | `SPC` (Space) | `SHF` (Shift) |
+| B | `BSP` (Backspace) | `R` |
+| X | `R` | `SPC` (Space) |
+| Y | `F` | `F` |
+| Left and right shoulder | `Tab`, `Q` | `Tab`, `Q` |
+| Left and right trigger | `RMB`, `LMB` | `RMB`, `LMB` |
+| Left and right stick click | `CTL` (Ctrl), `C` | `CTL` (Ctrl), `C` |
+| Left stick | `W` `A` `S` `D` | `W` `A` `S` `D` |
+| D-pad | the arrows | the arrows |
+| Menu, View | `Esc`, `V` | `Esc`, `V` |
+| Right stick | the stick's own picture (the mouse) | the stick's own picture (the mouse) |
+
+- `SPC`, `BSP`, `CTL` and `SHF` are short because the redrawn movie has to fit in the bytes of the one it
+  replaces (28,148 by upstream's measure, where the words written out came to 149 bytes too many).
+- **With native keys a prompt can name a key that does something else there.** Native keys stand for the title's
+  actions, not for controller buttons, and one button serves many actions: the cap for A is always `SPC`, also
+  where the title asks for A to sprint and `Shift` is the key that sprints. The table at the top of this page is
+  what the keys do.
+- For prompts that always match the key, use the keyboard as a PC-style gamepad, where each key *is* a button:
+  `VICTORY_NATIVE_INPUT=0` and `VICTORY_KBM_PC=1` (see "The keyboard as a gamepad" below).
+
+From upstream VIctory-xmem (`12a34fb`, its PR #882 by delacor, from SovietBearz0r's ReVictory-RDNA3 #75, with the
+Wine and Proton font fallbacks of larp-xmem). Larp draws its key caps into the same icon movie.
+
 ## Your own keys
 
 Copy `config/native-keys.default.txt`, change it, and name the copy in `run.conf` as the game sees the path

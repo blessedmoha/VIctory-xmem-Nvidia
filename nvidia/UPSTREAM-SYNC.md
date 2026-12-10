@@ -80,6 +80,31 @@ Notes on three of them:
   fingerprint. It had been a guess at the pursed lips on driver 620 (issue #15 of the archived repository); the
   test gives that guess nothing to stand on. To try it again: revert the commit that took it out.
 
+## Features taken by hand
+
+### Key prompts on screen, `VICTORY_PROMPTS` (2026-12-10)
+
+- Upstream `12a34fb` (feat(hle): add PC keyboard keycap and PlayStation button prompts), whole. Conflicts were only
+  in lists of modules this fork does not have (`menu`, `hid`, `hotplug`, `taps`, `timing`): left out.
+  `victory-hle` now depends on `victory-core` (for `pad`), as upstream's does.
+- Upstream `ba68f8b`, its `prompts.rs` part only (the compact key caps that keep the movie inside its payload); the
+  rest is for upstream's mouse hook and radial wheel.
+- Upstream `961702b`, its one line in `prompts.rs`.
+- Not taken: `cdc45f7` (`auto` by default, with a HID scan this fork does not have). Here the default stays
+  `xbox`, which changes nothing; `auto` works in the simpler form of `12a34fb`.
+- No file under `crates/victory-shader/src` changes: shader and pipeline caches stay in use.
+- Run under GE-Proton11-17 on the RTX 4070 SUPER machine: the 56 `prompts` tests (among them the two that draw
+  with the fonts Wine has), the 19 `gfx` tests and the 15 `dstorage` tests pass.
+- What each value shows and the limits of key caps with native keys: `nvidia/CONTROLS.md`.
+
+## Tests that fail in this fork as it was
+
+Three `victory-hle` tests fail under Wine at `119e4d4` already, before anything was taken, and still do:
+`gameinput::tests::a_host_pad_feeds_the_one_pad_which_never_goes`,
+`gameinput::tests::keys_feed_the_keyboard_and_the_stand_in_pad` and
+`gameinput::tests::pc_kbm_maps_pc_style_keys_and_smooths_mouse_look` (the stand-in pad reads as untouched in
+them). A run of the tests is judged against these three.
+
 ## Not taken
 
 - 82 upstream `fix` commits conflict in code. The ones looked at (`a4e09a4`, `baefc95`, `15f367e`, `49f0339`,
