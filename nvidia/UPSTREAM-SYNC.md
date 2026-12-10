@@ -11,7 +11,8 @@ This fork continues [CrumbleCode/VIctory-xmem-Nvidia](https://github.com/Crumble
 
 1. Only commits that do not touch `patches/mesa.patch` or `crates/victory-gpu/src/um*` are tried: those are the
    AMD driver side, which `nvidia/um-layer` replaces here.
-2. `git cherry-pick -x <upstream commit>`. A conflict in a file this fork does not have (upstream's docs, launcher,
+2. `git cherry-pick -x --empty=drop <upstream commit>` (a commit whose change is already here is left out; the
+   two empty commits of 2026-12-10 came in before this rule). A conflict in a file this fork does not have (upstream's docs, launcher,
    `.claude`) is resolved by leaving the file out. A conflict in code means the commit builds on work this fork does
    not have: it is skipped, not forced.
 3. A pick that only adds a piece of a script this fork never calls is dropped.
@@ -27,9 +28,9 @@ said per row below.
 
 | Upstream | Subject | Seen in the game here |
 |---|---|---|
-| 7bfa6cd | fix(panel): show full HUD text, add hardware line and F3 move/resize | no |
+| 7bfa6cd | fix(panel): show full HUD text, add hardware line and F3 move/resize | already in this fork: the commit is empty |
 | 8c4dd60 | fix(pipeline): keep the shader cache key while the glass switches are unset | no |
-| 07f003f | fix(hle): the upscaler keeps the title's allocator | no |
+| 07f003f | fix(hle): the upscaler keeps the title's allocator | already in this fork: the commit is empty |
 | 06a35d9 | fix(victory-pe): gate the tests that need a PE32+ test binary | not a game change |
 | c7304a9 | fix(config): stop pointing native-key edits at a Controls.cmd that does not exist | not a game change |
 | 9c4ad8b | fix(gpu): read VICTORY_WALLS_TRACE by the level grammar the loader uses | no |
