@@ -3301,6 +3301,9 @@ fn late_line(frames: f64) {
             t[3],
         );
     }
+    if let Some(heat) = crate::heat::line() {
+        tracing::info!("heat: title memory named by draws since the last line{heat}");
+    }
     if let Some(line) = crate::um::line() {
         let [submissions, ranges, bytes] =
             PLACED_WRITTEN.each_ref().map(|n| n.load(Ordering::Relaxed));

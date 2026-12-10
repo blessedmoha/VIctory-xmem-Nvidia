@@ -1328,6 +1328,7 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+        crate::heat::note(crate::heat::VIEW, address, 0);
         crate::um::cpu_ask(address, 1, "recorded root CBV/SRV/UAV");
         set(self.roots(compute), slot, Root::View(address));
     }
@@ -1350,6 +1351,7 @@ impl State {
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         self.vertex_stamp = self.vertex_stamp.wrapping_add(1);
         for (i, v) in views.iter().enumerate() {
+            crate::heat::note(crate::heat::VERTEX, v.address, u64::from(v.size));
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
                 *slot = *v;
             }
@@ -1370,6 +1372,9 @@ impl State {
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         self.index_stamp = self.index_stamp.wrapping_add(1);
+        if let Some(v) = view {
+            crate::heat::note(crate::heat::INDEX, v.address, u64::from(v.size));
+        }
         self.index = view.copied().unwrap_or_default();
     }
 

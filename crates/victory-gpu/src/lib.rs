@@ -44,6 +44,7 @@ pub(crate) mod fence;
 pub mod frame;
 #[cfg(windows)]
 mod framegen;
+mod heat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod gpuvm;
 #[cfg(windows)]
