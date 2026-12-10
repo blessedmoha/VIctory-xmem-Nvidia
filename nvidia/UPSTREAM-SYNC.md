@@ -17,11 +17,15 @@ This fork continues [CrumbleCode/VIctory-xmem-Nvidia](https://github.com/Crumble
    two empty commits of 2026-12-10 came in before this rule). A conflict in a file this fork does not have (upstream's docs, launcher,
    `.claude`) is resolved by leaving the file out. A conflict in code means the commit builds on work this fork does
    not have: it is skipped, not forced.
-3. A pick that only adds a piece of a script this fork never calls is dropped.
+3. A pick that only adds a piece of a script this fork never calls is dropped. So is one that repairs or names a
+   switch or feature this fork does not have.
 4. The tree must pass `./build.sh check --all-targets`, and `check --tests` for `victory-gpu`, `victory-shader` and
    `victory-hle`. A pick that breaks it is dropped.
 5. A pick that changes what the shader translator makes bumps `TRANSLATOR_VERSION`
-   (`crates/victory-shader/src/lib.rs`).
+   (`crates/victory-shader/src/lib.rs`). Any change under `crates/victory-shader/src` also changes the pipeline
+   fingerprint (`crates/victory-gpu/src/pipeline/known.rs`, `fingerprint`): every user then makes all shaders and
+   about 94,000 pipelines again. Such a pick stays only with a difference measured on an NVIDIA card, by a test on
+   the card or in the game; the daily run does not take one.
 
 Passing these checks means the code compiles. It does not mean a change was seen working in the game: that is
 said per row below.
@@ -31,7 +35,7 @@ said per row below.
 | Upstream | Subject | Seen in the game here |
 |---|---|---|
 | 7bfa6cd | fix(panel): show full HUD text, add hardware line and F3 move/resize | already in this fork: the commit is empty |
-| 8c4dd60 | fix(pipeline): keep the shader cache key while the glass switches are unset | no |
+| 8c4dd60 | fix(pipeline): keep the shader cache key while the glass switches are unset | taken out again the same day: this fork has none of the three switches |
 | 07f003f | fix(hle): the upscaler keeps the title's allocator | already in this fork: the commit is empty |
 | 06a35d9 | fix(victory-pe): gate the tests that need a PE32+ test binary | not a game change |
 | c7304a9 | fix(config): stop pointing native-key edits at a Controls.cmd that does not exist | not a game change |
@@ -51,11 +55,15 @@ said per row below.
 | 23fac88 | draw: require complete discovery before skipping pre-bake work | no |
 | e0192a4 | fix(draw): resolve decoration bake source slots through title view heap | no |
 | 78abbf2 | gameinput: enable VICTORY_ONE_PAD by default as documented | no |
-| 7d0d5bc | fix(shader): a fused multiply-add is rounded once | no |
+| 7d0d5bc | fix(shader): a fused multiply-add is rounded once | taken out again the same day: no difference on the card (below) |
 | 4daa8a8 | fix(launcher,shader): track VICTORY_SHADER_SOURCE_HASH in readiness and fix build.rs (the build.rs part) | not a game change |
 
-Own commit: `TRANSLATOR_VERSION` 8 to 9, for 7d0d5bc. This build makes its shader translations and its pipelines
-again (`./run.sh shaders`, then the pipelines before the first `play`).
+The shader translator (`crates/victory-shader/src`) and `TRANSLATOR_VERSION` (8) are as at `119e4d4`.
+
+Own change, not from upstream: `run.sh play` warns before the start when the game's memory cap is under what the
+open world needs, and after a run that the kernel ended for memory it says so (README, known problems). Tried with
+a stand-in for the game: a normal end, an end with an error, an end by the kernel at the cap, Ctrl+C and
+`systemctl --user stop` of the run's unit.
 
 Notes on three of them:
 
@@ -64,11 +72,12 @@ Notes on three of them:
 - **78abbf2**: the comment in `gameinput.rs` said `VICTORY_ONE_PAD` was on by default, the code turned it on only
   for `=1`. With it off the title keeps the stand-in pad it started with. This may be issue #14 of the archived
   repository (a DualSense Wine sees and the game does not); nobody has confirmed that.
-- **7d0d5bc**: resolved by hand (this fork has no `pure_loads`; only the `dx.precise` part was taken). The
-  `dx.precise` kind is number 14 after the fourteen kinds the module declares, as in upstream. Its test,
-  `legacy_multiply_adds_fuse_their_product_and_flush_their_sources`, is in the tree and has **not** been run on an
-  NVIDIA card yet. Whether it changes the pursed lips on driver 620 (issue #15 of the archived repository) is a guess
-  to check, nothing more.
+- **7d0d5bc**: taken (by hand: this fork has no `pure_loads`, only the `dx.precise` part), tested, taken out.
+  Its test, `legacy_multiply_adds_fuse_their_product_and_flush_their_sources`, passes on an RTX 4070 SUPER with
+  driver 620.85.02 both with the change and on the tree one commit before it: NVIDIA keeps the multiply-add fused
+  without the mark. Upstream needed it for Mesa. Here it only changed every translation and the pipeline
+  fingerprint. It had been a guess at the pursed lips on driver 620 (issue #15 of the archived repository); the
+  test gives that guess nothing to stand on. To try it again: revert the commit that took it out.
 
 ## Not taken
 
@@ -84,5 +93,9 @@ Notes on three of them:
 ## Open problems carried over from the archived repository
 
 - Flickering menus, black or garbled world (its issue #1): see "known problems" in the README (PCIe No Snoop).
+  One report from 2026-12-10 (RTX 4070 SUPER, driver 620.85.02, `119e4d4`): flickering in a session with No Snoop
+  on and pipelines still being made in play; none in a later session with No Snoop off and every pipeline made
+  before. That later session lasted about a minute, in the menus, so it does not say which of the two it was.
 - Pursed lips on driver 620 (its issue #15): cause not found. Workaround there: `VICTORY_LEAVE_OUT=7de0f9db96ddd295`.
+  The rounding of fused multiply-adds is the same with and without upstream 7d0d5bc on driver 620.85.02 (above).
 - DLSS frame generation (its issue #2) is a feature request, not started.

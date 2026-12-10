@@ -15,9 +15,9 @@ No game files in here. Bring your own dump.
 > What is new here: fixes taken from upstream VIctory-xmem, listed one by one in
 > [`nvidia/UPSTREAM-SYNC.md`](nvidia/UPSTREAM-SYNC.md) with what was skipped and why.
 >
-> **State, 2026-12-10:** the tree compiles (`./build.sh check --all-targets`). The changes taken so far have
-> **not been run in the game yet**, and the GPU tests have not been run. If you need the last state CrumbleCode
-> measured, use commit `119e4d4`. This build makes its shader translations and pipelines again.
+> **State, 2026-12-10:** the tree compiles (`./build.sh check --all-targets`). The fixes taken from upstream have
+> **not been run in the game yet**. If you need the last state CrumbleCode measured, use commit `119e4d4`. The
+> shader translator is unchanged from that commit, so shader and pipeline caches made by it stay in use.
 
 ## How it gets past the memory wall
 
@@ -197,12 +197,18 @@ PASS, WARN or FAIL with why; `play` prints its warnings in short.
   shader cache missed the large ray tracing pipelines every start (their
   embedded samplers' places differed from run to run), fixed since; see
   [nvidia/README.md](nvidia/README.md#shaders-and-pipelines).
-- The game can end about a minute into the open world with no message (its
-  log ends in "Terminated"): `run.sh` caps the game's memory at what is free
-  when it starts, less `KEEP_FREE` (8 GB by default), and the open world
+- The game can end about a minute after it opens with no message of its own
+  (its log ends in "Terminated"): `run.sh` caps the game's memory at what is
+  free when it starts, less `KEEP_FREE` (8 GB by default), and the open world
   needs about 18 GB inside that cap. With about 26 GB free at the start (a
   32 GB machine with a browser open) it no longer fits. `KEEP_FREE=7168` (in
   `run.conf` or on the command line), or fewer programs open, avoids it.
+  `run.sh play` now says so before the start when the cap is under 18 GB
+  (`WANT_RAM`, in MiB, for another figure), with the programs that hold the
+  most memory, and after such an end it says that the kernel ended the run
+  for memory. Seen on a second machine on 2026-12-10: 32 GB, 21.5 GB free, so
+  a cap of 13.5 GB, and the game was ended twice, each time about a minute
+  after it opened.
 - On Cinnamon the desktop was reported to crash with the game in a window:
   `VICTORY_FULLSCREEN=1`.
 - The very first run on a new NVIDIA shader cache (and the first after a
