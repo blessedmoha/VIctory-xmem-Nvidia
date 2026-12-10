@@ -331,7 +331,15 @@ step_dlss() {
   if [ -z "$ngx" ]; then echo "_nvngx.dll and nvngx.dll come with the NVIDIA driver (nvidia-utils): none found under /usr/lib*/nvidia/wine"; exit 1; fi
   if [ ! -f "$nvapi" ]; then echo "nvapi64.dll comes from proton: point at one with PROTON=/path/to/proton"; exit 1; fi
   if [ ! -d "$sys" ]; then echo "no prefix yet: run $root/setup.sh prefix"; exit 1; fi
-  install -m 644 "$ngx/_nvngx.dll" "$ngx/nvngx.dll" "$nvapi" "$sys/"
+  # NVAPI imports d3d11.dll, and Wine's own does not load here: DXVK's, of
+  # the release dxgi.dll is from (run.sh names it native with DLSS on only).
+  if [ ! -f "$deps/dlss/d3d11.dll" ]; then
+    fetch "${DXVK[@]}" "$deps/dxvk.tar.gz"
+    mkdir -p "$deps/dlss"
+    tar -xzf "$deps/dxvk.tar.gz" -C "$deps/dlss" --strip-components 2 --wildcards '*/x64/d3d11.dll'
+    rm "$deps/dxvk.tar.gz"
+  fi
+  install -m 644 "$ngx/_nvngx.dll" "$ngx/nvngx.dll" "$nvapi" "$deps/dlss/d3d11.dll" "$sys/"
   echo "DLSS: NGX core from $ngx and nvapi64.dll from $nvapi are in the prefix"
 }
 

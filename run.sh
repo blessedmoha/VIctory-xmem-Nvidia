@@ -84,7 +84,7 @@ for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
 if [ -n "${VICTORY_DLSS:-}" ] && [ "$VICTORY_DLSS" != 0 ]; then
   if [ ! -f "$WINEPREFIX/drive_c/windows/system32/_nvngx.dll" ]; then echo "DLSS: run $root/setup.sh dlss first"; exit 1; fi
   if [ ! -f "${DLSS_DIR:-}/nvngx_dlss.dll" ]; then echo "DLSS: write DLSS_DIR=/folder/with/nvngx_dlss.dll in $root/run.conf"; exit 1; fi
-  export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;nvapi64,nvngx,_nvngx=n" DXVK_ENABLE_NVAPI=1
+  export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;nvapi64,nvngx,_nvngx,d3d11=n" DXVK_ENABLE_NVAPI=1
   export VICTORY_DLSS_DIR=$(win "$DLSS_DIR")
 fi
 # VICTORY_UM_LAYER_DISABLE=1: without NVIDIA's layer (unified memory then
