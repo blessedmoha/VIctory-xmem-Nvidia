@@ -308,13 +308,16 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// NGX's own log lines (`VICTORY_DLSS_LOG=1`).
+/// NGX's own log lines (`VICTORY_DLSS_LOG=1`, `2` for all of them).
 unsafe extern "C" fn ngx_log(message: *const u8, _level: u32, _feature: i32) {
     if message.is_null() {
         return;
     }
     // SAFETY: NGX passes a terminated string, valid for the call.
     let text = unsafe { std::ffi::CStr::from_ptr(message.cast()) };
+    if cfg!(test) {
+        eprintln!("NGX: {}", text.to_string_lossy().trim_end());
+    }
     tracing::info!(
         "NGX: the library says: {}",
         text.to_string_lossy().trim_end()
@@ -438,7 +441,12 @@ fn prepare_once() -> Result<String, String> {
             .into_iter()
             .collect(),
     );
-    let log = std::env::var_os("VICTORY_DLSS_LOG").is_some_and(|v| v == "1");
+    let log_level = std::env::var("VICTORY_DLSS_LOG")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+        .min(2);
+    let log = log_level != 0;
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() {
             std::ptr::null()
@@ -448,7 +456,7 @@ fn prepare_once() -> Result<String, String> {
         path_count: paths.len() as u32,
         internal: std::ptr::null_mut(),
         log: log.then_some(ngx_log as LogCallback),
-        log_level: u32::from(log),
+        log_level,
         other_sinks_off: false,
     }));
     // NGX writes its own files (logs) under this folder.
@@ -880,6 +888,16 @@ mod tests {
             assert!((-0.5..0.5).contains(&x) && (-0.5..0.5).contains(&y));
             assert_eq!(jitter_offset(i, 32), jitter_offset(i + 32, 32));
         }
+    }
+
+    /// On a machine with the driver's NGX in the prefix:
+    /// `VICTORY_DLSS_LOG=2 VICTORY_DLSS_DIR=... <test exe> --ignored ngx_gets_ready --nocapture`.
+    #[test]
+    #[ignore = "needs an NVIDIA card, NGX's core and NVAPI in the prefix"]
+    fn ngx_gets_ready_on_this_machine() {
+        let answer = prepare();
+        eprintln!("prepare: {answer:?}");
+        assert!(answer.is_ok());
     }
 
     #[test]
