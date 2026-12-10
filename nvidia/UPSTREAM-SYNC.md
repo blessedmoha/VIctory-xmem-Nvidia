@@ -97,6 +97,37 @@ Notes on three of them:
   with the fonts Wine has), the 19 `gfx` tests and the 15 `dstorage` tests pass.
 - What each value shows and the limits of key caps with native keys: `nvidia/CONTROLS.md`.
 
+### The interface on a 4K plane of its own, `VICTORY_UI_PLANE` (2026-12-10)
+
+- The title lays its interface out one to one on a 3840x2160 canvas: at a 2560x1440 output it is half again too
+  large, at 1920x1080 twice (a report here: "ui is way too big" at 1920x1080).
+- Upstream `7e2ff69` (the plane at 2560x1440 with `VICTORY_UI_PLANE=3840x2160`) and `2ea05af` (on by default at
+  1920x1080, `VICTORY_UI_PLANE=0` for none; 1280x720 with `=1`), fitted to this fork's `apply_asked`, which is one
+  function here. Not taken: `a106b47` (the plane on upstream's FSR path). The two planes are composed by
+  `victory_gpu::compose`, which this fork had.
+- Run under GE-Proton11-17: the 11 `resolution` tests of `victory-loader` pass. In the game at 1920x1080 the three
+  sites were patched (`1920x1080 scene, 3840x2160 interface ... Done`).
+
+### The title's threads on the host's better cores, `VICTORY_CORES` (2026-12-10)
+
+- The title pins its threads by console processor numbers. On an i7-12700KF (8 P cores as processors 0 to 15,
+  4 E cores as 16 to 19) a thread dump of this fork showed 10 of its threads on `0x1f00` (processors 8 to 12: two
+  and a half cores), 8 on `0xff`, 11 on `0x3fff`, and none on the eighth P core.
+- Upstream's `modules/placement.rs` as of `7ea84bb` (from `f55a0e2`, with `ecd22de`), `spawn_main_with` in the
+  loader, and the calls in `xasync`, the input poll thread and `run.rs`. `fast` (the default) binds title threads
+  to the better cores where the host has more than one kind and drops the console's masks; `title` and `free` are
+  the other modes. The rest of `f55a0e2` is not taken.
+- Run under GE-Proton11-17: its 3 tests pass. In the game on that CPU: `title threads are bound to the host's
+  better cores as each starts ... bound="0-15" free="0-19"`.
+
+### The audio DSP's convolutions (2026-12-10)
+
+- This fork's `modules/dsp.rs` computed nothing, so the title's reverb returns were dry. Upstream's `dsp.rs` and
+  `dsp/convolve.rs` as of `7ea84bb` (`e942fb1`, `11575d5`, `05604e2`), unchanged: mono convolutions are computed
+  (reverbs, rooms and cars, the radio and phone speaker), on a thread of their own (`VICTORY_DSP_ASYNC=0`: on the
+  title's mixing thread). Stereo convolutions and the other block transforms are still not computed.
+- Run under GE-Proton11-17: its 10 tests pass (1 ignored). In the game: `audio DSP connected`.
+
 ## Tests that fail in this fork as it was
 
 Three `victory-hle` tests fail under Wine at `119e4d4` already, before anything was taken, and still do:
