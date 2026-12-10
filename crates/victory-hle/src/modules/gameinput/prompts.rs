@@ -347,10 +347,29 @@ fn key_label(key: u8) -> Option<&'static str> {
     })
 }
 
+/// Compact keycap labels for active PC/native layouts so multi-character keys
+/// (`SPC`, `BSP`, `CTL`, `SHF`) stay crisp inside a 64x64 cell and keep the
+/// redrawn GFx icon movie comfortably below the 28,148-byte DirectStorage cap.
+fn compact_key_label(key: u8) -> Option<&'static str> {
+    Some(match key {
+        VK_BACK => "BSP",
+        0x10 | 0xA0 | 0xA1 => "SHF",
+        0x11 | 0xA2 | 0xA3 => "CTL",
+        0x20 => "SPC",
+        _ => return key_label(key),
+    })
+}
+
 fn input_labels_for(layout: KeyLayout, controls: &[PadControl]) -> Option<Vec<&'static str>> {
     controls
         .iter()
-        .map(|&control| key_label(layout.key(control)?))
+        .map(|&control| {
+            let vk = layout.key(control)?;
+            match layout {
+                KeyLayout::Fallback => key_label(vk),
+                KeyLayout::Native | KeyLayout::PcPad => compact_key_label(vk),
+            }
+        })
         .collect()
 }
 
@@ -825,7 +844,11 @@ mod tests {
 
         assert_eq!(
             controls(30).and_then(|c| input_labels_for(KeyLayout::Native, c)),
-            Some(vec!["Space"])
+            Some(vec!["SPC"])
+        );
+        assert_eq!(
+            controls(31).and_then(|c| input_labels_for(KeyLayout::Native, c)),
+            Some(vec!["BSP"])
         );
         assert_eq!(
             controls(35).and_then(|c| input_labels_for(KeyLayout::Native, c)),
@@ -836,8 +859,12 @@ mod tests {
             Some(vec!["LMB"])
         );
         assert_eq!(
+            controls(16).and_then(|c| input_labels_for(KeyLayout::Native, c)),
+            Some(vec!["CTL"])
+        );
+        assert_eq!(
             controls(30).and_then(|c| input_labels_for(KeyLayout::PcPad, c)),
-            Some(vec!["Shift"])
+            Some(vec!["SHF"])
         );
         // Right stick directions are left unmapped under mouse look (icons 21..=24, 26..=29, 59),
         // while right stick click (icon 25 -> C) IS redrawn.
@@ -847,6 +874,31 @@ mod tests {
                 !matches!(id / 100, 21..=24 | 26..=29 | 59)
             });
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_and_pc_pad_keycaps_stay_smaller_than_fallback_with_host_fonts() {
+        use super::{KeyLayout, key_caps_for};
+
+        let fonts = super::font::Fonts::open();
+        let glyph = |c| fonts.glyph(c);
+        let original = icon_movie(&known_icons());
+        let fallback = key_caps_for(KeyLayout::Fallback, &original, &glyph).unwrap();
+        let native = key_caps_for(KeyLayout::Native, &original, &glyph).unwrap();
+        let pc_pad = key_caps_for(KeyLayout::PcPad, &original, &glyph).unwrap();
+        assert!(
+            native.len() < fallback.len(),
+            "native keycaps ({}) must stay smaller than fallback ({}) to fit the 28,148 B Series payload",
+            native.len(),
+            fallback.len()
+        );
+        assert!(
+            pc_pad.len() < fallback.len(),
+            "pc_pad keycaps ({}) must stay smaller than fallback ({}) to fit the 28,148 B Series payload",
+            pc_pad.len(),
+            fallback.len()
+        );
     }
 
     #[test]
