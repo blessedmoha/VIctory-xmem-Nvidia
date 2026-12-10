@@ -208,7 +208,11 @@ PASS, WARN or FAIL with why; `play` prints its warnings in short.
   most memory, and after such an end it says that the kernel ended the run
   for memory. Seen on a second machine on 2026-12-10: 32 GB, 21.5 GB free, so
   a cap of 13.5 GB, and the game was ended twice, each time about a minute
-  after it opened.
+  after it opened. There the 18 GB were not enough either: with a cap of
+  20.6 GB (`KEEP_FREE=3072`) the cap and the 2 GB of swap a run may use were
+  both full six minutes in, in cutscenes at 2560x1440, and the frame rate fell
+  to single figures. `SWAP_MAX=8G` (2G by default) lets a run short of memory
+  go on, slower, where it would be ended.
 - On Cinnamon the desktop was reported to crash with the game in a window:
   `VICTORY_FULLSCREEN=1`.
 - The very first run on a new NVIDIA shader cache (and the first after a

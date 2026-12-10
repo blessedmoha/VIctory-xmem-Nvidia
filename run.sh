@@ -156,21 +156,35 @@ started=$(date '+%Y-%m-%d %H:%M:%S')
 # terminal reach it as before (they go to the whole process group). A signal
 # sent to this script alone no longer ends the run; from elsewhere,
 # `systemctl --user stop um-play-<this script's pid>.scope` does.
-systemd-run --user --scope --collect -q --unit "$unit" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
-  unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
-code=$?
-# A run that passes its memory cap is ended by the kernel with no message of
-# its own: the log stops, the shell says "Terminated" at most (2026-12-10: a
-# cap of 13.5 GB with 21.5 GB free, twice, each about a minute after the game
-# opened). The user's service manager notes it for the unit: say it here, with
-# what to change.
-if (( code != 0 )) && command -v journalctl >/dev/null; then
-  if (( code == 137 || code == 143 )); then sleep 1; fi
-  if journalctl --user -q --no-pager --since "$started" 2>/dev/null | grep -F "$unit.scope" | grep -q -i -E 'OOM killer|oom-kill'; then
-    echo "The kernel ended this run for memory: it passed its cap of $cap MiB ($avail MiB were free at the start, less KEEP_FREE=${KEEP_FREE:-8192})."
-    if [ "$mode" = play ]; then
-      echo "The open world needs about $want MiB inside the cap: close programs before the start, or set KEEP_FREE lower in run.conf (README, known problems)."
+#
+# The braces make bash read everything down to the exit before the run starts.
+# bash reads a script as it goes: without them, this file written in place
+# while a run is open (by an editor or a script; git replaces the file, which
+# does no harm) would have bash carry on, after the run, somewhere in the new
+# text.
+#
+# SWAP_MAX: how much of the run's memory may go to swap (2G by default; any
+# size systemd takes, e.g. SWAP_MAX=8G in run.conf). Past the cap and this the
+# kernel ends the run; with more of it a run short of memory slows down
+# instead (2026-12-10: 20.6 GB and 2 GB were both full six minutes in, on a
+# 32 GB machine with 8 GB held by other programs).
+{
+  systemd-run --user --scope --collect -q --unit "$unit" -p "MemoryMax=${cap}M" -p "MemorySwapMax=${SWAP_MAX:-2G}" -- \
+    unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+  code=$?
+  # A run that passes its memory cap is ended by the kernel with no message of
+  # its own: the log stops, the shell says "Terminated" at most (2026-12-10: a
+  # cap of 13.5 GB with 21.5 GB free, twice, each about a minute after the game
+  # opened). The user's service manager notes it for the unit: say it here, with
+  # what to change.
+  if (( code != 0 )) && command -v journalctl >/dev/null; then
+    if (( code == 137 || code == 143 )); then sleep 1; fi
+    if journalctl --user -q --no-pager --since "$started" 2>/dev/null | grep -F "$unit.scope" | grep -q -i -E 'OOM killer|oom-kill'; then
+      echo "The kernel ended this run for memory: it passed its cap of $cap MiB ($avail MiB were free at the start, less KEEP_FREE=${KEEP_FREE:-8192}) and its swap (SWAP_MAX=${SWAP_MAX:-2G})."
+      if [ "$mode" = play ]; then
+        echo "The open world needs about $want MiB inside the cap: close programs before the start, or set KEEP_FREE lower or SWAP_MAX higher in run.conf (README, known problems)."
+      fi
     fi
   fi
-fi
-exit "$code"
+  exit "$code"
+}
