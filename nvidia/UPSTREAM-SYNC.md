@@ -12,7 +12,8 @@ This fork continues [CrumbleCode/VIctory-xmem-Nvidia](https://github.com/Crumble
 1. Only commits that do not touch `patches/mesa.patch` or `crates/victory-gpu/src/um*` are tried: those are the
    AMD driver side, which `nvidia/um-layer` replaces here.
    The daily run tries bug fixes only (a subject that starts with `fix`); a feature comes over by hand, after
-   someone has run it.
+   someone has run it. The daily run also leaves out every commit that changes a file under
+   `crates/victory-shader/src` (rule 5 says why), and records it as left for a hand pick.
 2. `git cherry-pick -x --empty=drop <upstream commit>` (a commit whose change is already here is left out; the
    two empty commits of 2026-12-10 came in before this rule). A conflict in a file this fork does not have (upstream's docs, launcher,
    `.claude`) is resolved by leaving the file out. A conflict in code means the commit builds on work this fork does
