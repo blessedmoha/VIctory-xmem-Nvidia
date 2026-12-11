@@ -16,6 +16,27 @@ pub(crate) const VIEW: usize = 2;
 static BYTES: [[AtomicU64; REGIONS]; 3] = [const { [const { AtomicU64::new(0) }; REGIONS] }; 3];
 static CALLS: [[AtomicU64; REGIONS]; 3] = [const { [const { AtomicU64::new(0) }; REGIONS] }; 3];
 
+/// One byte for each 64 KiB page of title memory: set when a draw or
+/// dispatch names a root view there. NVIDIA's layer reads and clears them
+/// (`um::share_marks`): the mapped runs they lie in are what the card is
+/// about to read, and get the copies in card memory first
+/// (`VICTORY_UM_CARD_COPY_MB`, nvidia/um-layer).
+static MARKS: [std::sync::atomic::AtomicU8; 1 << 21] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 1 << 21];
+
+pub(crate) fn marks() -> (*const u8, u64) {
+    (MARKS.as_ptr().cast(), MARKS.len() as u64)
+}
+
+pub(crate) fn mark(address: u64) {
+    if let Some(m) = MARKS.get((address >> 16) as usize) {
+        // (a plain store: the layer's clearing may lose one, the next draw sets it again)
+        if m.load(Relaxed) == 0 {
+            m.store(1, Relaxed);
+        }
+    }
+}
+
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAT_LOG").is_some_and(|v| v == "1"))

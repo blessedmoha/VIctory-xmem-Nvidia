@@ -46,6 +46,10 @@
 
 /* The ABI of patches/mesa.patch (src/amd/vulkan/radv_um.h). */
 #define STYPE_MEMORY_ALIAS_INFO ((VkStructureType)1000999001)
+/* victory's own, to this layer alone: where it marks the pages its draws'
+ * root views name (one byte a 64 KiB page from address 0; set there, read
+ * and cleared here). */
+#define STYPE_MEMORY_MARKS_INFO ((VkStructureType)1000999002)
 #define ALIAS_SPACE 0x80000000u
 #define ALIAS_HIDDEN 0x40000000u
 #define ALIAS_REVEAL 0x20000000u
@@ -57,6 +61,13 @@ typedef struct {
    VkDeviceSize size;
    uint32_t protection;
 } AliasInfo;
+
+typedef struct {
+   VkStructureType sType;
+   const void *pNext;
+   uint8_t *marks;
+   uint64_t pages;
+} MarksInfo;
 
 #define PAGE (64ull << 10)
 #define SPARSE_AT_LEAST (1ull << 30)
@@ -408,6 +419,8 @@ typedef struct Pool {
    uint32_t import_count;
    Slot **slots; /* all live ones, to free them with the pool */
    uint32_t slot_count;
+   void *view;      /* a pool in RAM read whole by the layer (card copies), */
+   VkBuffer source; /* and as a buffer of the card's device, to copy from */
 } Pool;
 
 typedef struct Alias {
@@ -1342,6 +1355,854 @@ residency_log(Device *d)
 }
 
 /* Shows the card what changed since the last submission: under um.lock. */
+
+/* ------------------------------------------------------------------------ */
+/* Card copies (VICTORY_UM_CARD_COPY_MB=<MB>, off without it)                */
+/*
+ * Title memory in RAM is read by the card over PCIe, and that is what holds
+ * the frame on NVIDIA: with 2.75 GB of title memory on the card and 11.7 GB
+ * in RAM the card took ~4.2 GB/s from RAM and wrote ~0.6 GB/s back, and with
+ * 2.2 GB more of it in RAM the traffic stayed at the same ~4.8 GB/s while the
+ * frame rate fell from 24.6 to 10.8 (RTX 4070 SUPER, PCIe 4.0 x16).
+ *
+ * So the pages the title maps in one window of its address space (where its
+ * draws' buffers lie: VICTORY_UM_CARD_COPY_AT=<start>-<end>, hex) are shown
+ * to the card from copies in card memory, up to so many MB. The processor
+ * keeps its own page in RAM; a thread of the layer compares every copied page
+ * with a checksum of what was last copied and has it copied again when the
+ * title wrote it. A page that changes pass after pass is the title's to write
+ * every frame: it goes back to being shown from RAM. What the card writes
+ * into a copied page the processor does not see: the window is one the card
+ * reads.
+ *
+ * The copies lie in card memory the processor does not see, and the card
+ * fills them itself (a copy command on the layer's queue, ahead of the bind):
+ * of memory the processor sees the driver gives about 4 GB in all, which the
+ * title's own write-combined memory nearly takes (3 GB), and it gave no more
+ * after 0.9 GB of copies while 1.1 GB of the card stood free.
+ */
+
+enum { COPY_SLAB_PAGES = 1024, COPY_CHANGES_MOST = 4, COPY_SENT_MOST = 64 };
+
+typedef struct CopyPage {
+   uint32_t slot;       /* + 1; 0: no copy */
+   uint32_t pool;       /* the pool the page is copied from */
+   const uint8_t *from; /* the page in the layer's view of that pool */
+   VkBuffer source;     /* that pool as a buffer of the card's device, */
+   uint64_t source_at;  /* and the page in it */
+   uint64_t sum;        /* of what was last copied */
+   uint32_t order;      /* which copy it was, of all made: the oldest goes first */
+   uint32_t since_ms;   /* when it was made */
+   uint8_t changes;     /* passes in a row that found it written */
+   uint8_t quiet;       /* passes in a row that found it as it was (to 255) */
+   uint8_t back;        /* shown from RAM again, until something else is mapped there */
+   uint8_t fresh;       /* no checksum yet: the copies' thread takes the first one */
+   uint32_t seen_ms;    /* when a draw last named the mapped run it lies in (0: never) */
+   uint32_t asked_ms;   /* when a copy was last asked for it, seen and without one */
+} CopyPage;
+
+typedef struct CopyJob {
+   VkBuffer from, to;
+   VkBufferCopy region;
+} CopyJob;
+
+static struct {
+   pthread_mutex_t lock; /* taken after um.lock, never before it; before a device's bind_lock */
+   int64_t most_mb;      /* -1: not read yet */
+   int64_t keep_mb;      /* of the card's budget left alone */
+   uint64_t start, end;
+   int scan_ms;
+   Device *device;
+   VkDeviceMemory *slabs;
+   VkBuffer *slab_buffers;
+   uint32_t slab_count;
+   uint32_t *spare;
+   uint32_t spare_count, spare_cap;
+   CopyPage *pages;
+   bool thread;
+   uint64_t live, made, again, back, full, passes, pass_ns, moved_out, pass, asked, seen_pages;
+   int64_t refused_at; /* when the card last gave no more memory (ns) */
+   /* victory's marks of the pages its draws name (STYPE_MEMORY_MARKS_INFO),
+    * and where the search for a copy nothing named lately goes on. */
+   uint8_t *marks;
+   uint64_t mark_pages;
+   uint32_t hand;
+   /* The copies in the order they were made (page index and its order then;
+    * an entry whose page has another order since is skipped), for
+    * VICTORY_UM_CARD_COPY_OLDEST_OUT. */
+   struct { uint32_t page, order; } *line;
+   uint32_t line_head, line_count, line_cap, order;
+   /* Copy commands not sent yet (flush gathers them and sends them ahead of
+    * its binds), and those sent whose command buffers are not freed yet. */
+   CopyJob *jobs;
+   size_t job_count, job_cap;
+   VkCommandPool commands;
+   struct { VkCommandBuffer buffer; VkFence fence; } sent[COPY_SENT_MOST];
+   uint32_t sent_count;
+   PFN_vkCreateCommandPool CreateCommandPool;
+   PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
+   PFN_vkFreeCommandBuffers FreeCommandBuffers;
+   PFN_vkBeginCommandBuffer BeginCommandBuffer;
+   PFN_vkEndCommandBuffer EndCommandBuffer;
+   PFN_vkCmdCopyBuffer CmdCopyBuffer;
+   PFN_vkCreateFence CreateFence;
+   PFN_vkDestroyFence DestroyFence;
+   PFN_vkGetFenceStatus GetFenceStatus;
+   PFN_vkWaitForFences WaitForFences;
+} copies = {.lock = PTHREAD_MUTEX_INITIALIZER, .most_mb = -1};
+
+static bool
+copies_on(void)
+{
+   if (copies.most_mb < 0) {
+      const char *mb = getenv("VICTORY_UM_CARD_COPY_MB");
+      copies.most_mb = mb && *mb ? atoll(mb) : 0;
+      if (copies.most_mb < 0)
+         copies.most_mb = 0;
+      const char *keep = getenv("VICTORY_UM_CARD_COPY_KEEP_MB");
+      copies.keep_mb = keep && *keep ? atoll(keep) : 384;
+      copies.start = 0xe40000000ull;
+      copies.end = 0x1000000000ull;
+      const char *at = getenv("VICTORY_UM_CARD_COPY_AT");
+      if (at && *at) {
+         char *rest = NULL;
+         const uint64_t a = strtoull(at, &rest, 16);
+         const uint64_t b = rest && *rest == '-' ? strtoull(rest + 1, NULL, 16) : 0;
+         if (b > a) {
+            copies.start = a & ~(PAGE - 1);
+            copies.end = b & ~(PAGE - 1);
+         }
+      }
+      const char *ms = getenv("VICTORY_UM_CARD_COPY_SCAN_MS");
+      copies.scan_ms = ms && *ms ? atoi(ms) : 200;
+      if (copies.scan_ms < 10)
+         copies.scan_ms = 10;
+      if (copies.most_mb)
+         copies.pages = calloc((copies.end - copies.start) / PAGE, sizeof(*copies.pages));
+      if (!copies.pages)
+         copies.most_mb = 0;
+      else
+         say(0, "card copies: pages mapped at 0x%llx-0x%llx are shown to the card from copies in its own memory, %lld MB at most with %lld MB of its budget left alone, looked at every %d ms (VICTORY_UM_CARD_COPY_MB)",
+             (unsigned long long)copies.start, (unsigned long long)copies.end, (long long)copies.most_mb,
+             (long long)copies.keep_mb, copies.scan_ms);
+   }
+   return copies.most_mb != 0;
+}
+
+static uint64_t
+copy_sum(const uint8_t *page)
+{
+   const uint64_t *w = (const uint64_t *)page;
+   uint64_t a = 0x9e3779b97f4a7c15ull, b = 0x7f4a7c159e3779b9ull, c = 0, e = 0;
+   for (size_t i = 0; i < PAGE / 8; i += 4) {
+      a = (a ^ w[i]) * 0xff51afd7ed558ccdull;
+      b = (b ^ w[i + 1]) * 0xc4ceb9fe1a85ec53ull;
+      c = (c + w[i + 2]) * 0x9e3779b97f4a7c15ull;
+      e = ((e << 7) | (e >> 57)) ^ w[i + 3];
+   }
+   return a ^ (b >> 3) ^ (c << 5) ^ e;
+}
+
+/* The device's functions the copies need, once. False: no copies. */
+static bool
+copy_functions(Device *d)
+{
+   if (copies.commands)
+      return true;
+   if (!d->bind_queue || !d->gdpa)
+      return false;
+#define G(name) copies.name = (PFN_vk##name)d->gdpa(d->device, "vk" #name)
+   G(CreateCommandPool);
+   G(AllocateCommandBuffers);
+   G(FreeCommandBuffers);
+   G(BeginCommandBuffer);
+   G(EndCommandBuffer);
+   G(CmdCopyBuffer);
+   G(CreateFence);
+   G(DestroyFence);
+   G(GetFenceStatus);
+   G(WaitForFences);
+#undef G
+   if (!copies.CreateCommandPool || !copies.AllocateCommandBuffers || !copies.FreeCommandBuffers ||
+       !copies.BeginCommandBuffer || !copies.EndCommandBuffer || !copies.CmdCopyBuffer || !copies.CreateFence ||
+       !copies.DestroyFence || !copies.GetFenceStatus || !copies.WaitForFences)
+      return false;
+   VkCommandPoolCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+      .queueFamilyIndex = d->bind_family,
+   };
+   if (copies.CreateCommandPool(d->device, &info, NULL, &copies.commands)) {
+      copies.commands = VK_NULL_HANDLE;
+      return false;
+   }
+   return true;
+}
+
+/* Under copies.lock. The card's memory still free under its budget, in MB
+ * (a large number where the driver does not say). */
+static int64_t
+copy_budget_left(Device *d)
+{
+   if (!d->instance || !d->instance->GetPhysicalDeviceMemoryProperties2)
+      return INT64_MAX >> 21;
+   VkPhysicalDeviceMemoryBudgetPropertiesEXT b = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+   VkPhysicalDeviceMemoryProperties2 p = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &b};
+   d->instance->GetPhysicalDeviceMemoryProperties2(d->physical, &p);
+   int64_t left = INT64_MAX >> 21;
+   for (uint32_t h = 0; h < p.memoryProperties.memoryHeapCount; h++)
+      if ((p.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && b.heapBudget[h])
+         left = ((int64_t)b.heapBudget[h] - (int64_t)b.heapUsage[h]) >> 20;
+   return left;
+}
+
+/* Under copies.lock. A slot of card memory for one page, or UINT32_MAX. */
+static uint32_t
+copy_slot_take(Device *d)
+{
+   if (copies.spare_count)
+      return copies.spare[--copies.spare_count];
+   if ((uint64_t)(copies.slab_count + 1) * COPY_SLAB_PAGES * PAGE > (uint64_t)copies.most_mb << 20)
+      return UINT32_MAX;
+   /* (asked again two seconds after the card had none to give) */
+   if (copies.refused_at && now_ns() - copies.refused_at < 2000000000ll)
+      return UINT32_MAX;
+   const uint64_t bytes = (uint64_t)COPY_SLAB_PAGES * PAGE;
+   if (copy_budget_left(d) < copies.keep_mb + (int64_t)(bytes >> 20)) {
+      copies.refused_at = now_ns();
+      return UINT32_MAX;
+   }
+   uint32_t type = UINT32_MAX;
+   for (uint32_t t = 0; t < d->memory.memoryTypeCount && type == UINT32_MAX; t++)
+      if (d->memory.memoryTypes[t].propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+         type = t;
+   if (type == UINT32_MAX)
+      return UINT32_MAX;
+   VkMemoryAllocateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = bytes,
+      .memoryTypeIndex = type,
+   };
+   VkBufferCreateInfo buffer_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = bytes,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   VkDeviceMemory memory = VK_NULL_HANDLE;
+   VkBuffer buffer = VK_NULL_HANDLE;
+   VkResult r = d->AllocateMemory(d->device, &info, NULL, &memory);
+   if (!r) {
+      r = d->CreateBuffer(d->device, &buffer_info, NULL, &buffer);
+      if (!r)
+         r = d->BindBufferMemory(d->device, buffer, memory, 0);
+      if (r) {
+         if (buffer)
+            d->DestroyBuffer(d->device, buffer, NULL);
+         d->FreeMemory(d->device, memory, NULL);
+      }
+   }
+   if (r) {
+      say(1, "card copies: the card gave no %llu MB more (%d) with %llu MB held", (unsigned long long)(bytes >> 20), r,
+          (unsigned long long)(copies.slab_count * (bytes >> 20)));
+      copies.refused_at = now_ns();
+      return UINT32_MAX;
+   }
+   copies.refused_at = 0;
+   copies.slabs = realloc(copies.slabs, (copies.slab_count + 1) * sizeof(*copies.slabs));
+   copies.slab_buffers = realloc(copies.slab_buffers, (copies.slab_count + 1) * sizeof(*copies.slab_buffers));
+   copies.slabs[copies.slab_count] = memory;
+   copies.slab_buffers[copies.slab_count] = buffer;
+   const uint32_t first = copies.slab_count++ * COPY_SLAB_PAGES;
+   if (copies.spare_count + COPY_SLAB_PAGES > copies.spare_cap) {
+      copies.spare_cap = copies.spare_count + COPY_SLAB_PAGES;
+      copies.spare = realloc(copies.spare, copies.spare_cap * sizeof(*copies.spare));
+   }
+   for (uint32_t i = COPY_SLAB_PAGES; i-- > 1;)
+      copies.spare[copies.spare_count++] = first + i;
+   return first;
+}
+
+/* Under copies.lock. */
+static void
+copy_let_go(CopyPage *c)
+{
+   if (!c->slot)
+      return;
+   if (copies.spare_count == copies.spare_cap) {
+      copies.spare_cap = copies.spare_cap ? copies.spare_cap * 2 : COPY_SLAB_PAGES;
+      copies.spare = realloc(copies.spare, copies.spare_cap * sizeof(*copies.spare));
+   }
+   copies.spare[copies.spare_count++] = c->slot - 1;
+   c->slot = 0;
+   copies.live--;
+}
+
+/* Under copies.lock: the page's copy is to be filled (again) by the card. */
+static void
+copy_job(const CopyPage *c)
+{
+   if (copies.job_count == copies.job_cap) {
+      copies.job_cap = copies.job_cap ? copies.job_cap * 2 : 1024;
+      copies.jobs = realloc(copies.jobs, copies.job_cap * sizeof(*copies.jobs));
+   }
+   const uint32_t slot = c->slot - 1;
+   copies.jobs[copies.job_count++] = (CopyJob){
+      .from = c->source,
+      .to = copies.slab_buffers[slot / COPY_SLAB_PAGES],
+      .region = {.srcOffset = c->source_at, .dstOffset = (uint64_t)(slot % COPY_SLAB_PAGES) * PAGE, .size = PAGE},
+   };
+}
+
+/* Under copies.lock: the gathered copy commands go to the card on the layer's
+ * queue, in one command buffer; what is sent after them on that queue (the
+ * binds) runs after them. */
+static void
+copy_jobs_send(void)
+{
+   Device *d = copies.device;
+   if (!copies.job_count || !d || !copies.commands) {
+      copies.job_count = 0;
+      return;
+   }
+   pthread_mutex_lock(&d->bind_lock);
+   /* command buffers of copies the card has done go back */
+   uint32_t kept = 0;
+   for (uint32_t i = 0; i < copies.sent_count; i++) {
+      if (copies.GetFenceStatus(d->device, copies.sent[i].fence) == VK_SUCCESS) {
+         copies.FreeCommandBuffers(d->device, copies.commands, 1, &copies.sent[i].buffer);
+         copies.DestroyFence(d->device, copies.sent[i].fence, NULL);
+      } else {
+         copies.sent[kept++] = copies.sent[i];
+      }
+   }
+   copies.sent_count = kept;
+   if (copies.sent_count == COPY_SENT_MOST) {
+      copies.WaitForFences(d->device, 1, &copies.sent[0].fence, VK_TRUE, UINT64_MAX);
+      copies.FreeCommandBuffers(d->device, copies.commands, 1, &copies.sent[0].buffer);
+      copies.DestroyFence(d->device, copies.sent[0].fence, NULL);
+      memmove(&copies.sent[0], &copies.sent[1], (--copies.sent_count) * sizeof(copies.sent[0]));
+   }
+   VkCommandBufferAllocateInfo allocate = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = copies.commands,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   VkCommandBuffer buffer = VK_NULL_HANDLE;
+   VkFence fence = VK_NULL_HANDLE;
+   VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   VkResult r = copies.AllocateCommandBuffers(d->device, &allocate, &buffer);
+   if (!r && d->set_loader_data)
+      d->set_loader_data(d->device, buffer);
+   if (!r)
+      r = copies.CreateFence(d->device, &fence_info, NULL, &fence);
+   if (!r) {
+      VkCommandBufferBeginInfo begin = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+      };
+      r = copies.BeginCommandBuffer(buffer, &begin);
+   }
+   if (!r) {
+      /* one command for each run of jobs between the same two buffers */
+      VkBufferCopy *regions = malloc(copies.job_count * sizeof(*regions));
+      for (size_t i = 0; i < copies.job_count;) {
+         size_t n = 0;
+         const VkBuffer from = copies.jobs[i].from, to = copies.jobs[i].to;
+         for (; i < copies.job_count && copies.jobs[i].from == from && copies.jobs[i].to == to; i++)
+            regions[n++] = copies.jobs[i].region;
+         copies.CmdCopyBuffer(buffer, from, to, (uint32_t)n, regions);
+      }
+      free(regions);
+      r = copies.EndCommandBuffer(buffer);
+   }
+   if (!r) {
+      VkSubmitInfo submit = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1,
+         .pCommandBuffers = &buffer,
+      };
+      r = d->QueueSubmit(d->bind_queue, 1, &submit, fence);
+   }
+   if (r) {
+      say(0, "card copies: copy commands not sent (%d)", r);
+      if (fence)
+         copies.DestroyFence(d->device, fence, NULL);
+      if (buffer)
+         copies.FreeCommandBuffers(d->device, copies.commands, 1, &buffer);
+   } else {
+      copies.sent[copies.sent_count].buffer = buffer;
+      copies.sent[copies.sent_count++].fence = fence;
+   }
+   pthread_mutex_unlock(&d->bind_lock);
+   copies.job_count = 0;
+}
+
+static void *copier(void *unused);
+
+/* Under copies.lock. */
+static void
+copy_line_add(uint32_t page, uint32_t order)
+{
+   if (copies.line_count == copies.line_cap) {
+      /* entries of copies that are gone are left out; more room if most stay */
+      uint32_t kept = 0;
+      for (uint32_t i = 0; i < copies.line_count; i++) {
+         const uint32_t at = (copies.line_head + i) % copies.line_cap;
+         const CopyPage *c = &copies.pages[copies.line[at].page];
+         kept += c->slot && c->order == copies.line[at].order;
+      }
+      const uint32_t cap = !copies.line_cap ? 4096 : kept > copies.line_cap / 2 ? copies.line_cap * 2 : copies.line_cap;
+      void *line = calloc(cap, sizeof(*copies.line));
+      uint32_t n = 0;
+      for (uint32_t i = 0; i < copies.line_count; i++) {
+         const uint32_t at = (copies.line_head + i) % copies.line_cap;
+         const CopyPage *c = &copies.pages[copies.line[at].page];
+         if (c->slot && c->order == copies.line[at].order)
+            memcpy((char *)line + n++ * sizeof(*copies.line), &copies.line[at], sizeof(*copies.line));
+      }
+      free(copies.line);
+      copies.line = line;
+      copies.line_cap = cap;
+      copies.line_head = 0;
+      copies.line_count = n;
+   }
+   copies.line[(copies.line_head + copies.line_count++) % copies.line_cap].page = page;
+   copies.line[(copies.line_head + copies.line_count - 1) % copies.line_cap].order = order;
+}
+
+/* Under um.lock and copies.lock, with no slot to spare: the oldest copy, if it
+ * is older than two seconds, goes back to being shown from RAM (its bind is
+ * added to `binds`) and its slot is given. UINT32_MAX: none goes. */
+static uint32_t
+copy_oldest_out(Device *d, Binds *binds)
+{
+   const uint32_t now = (uint32_t)(now_ns() / 1000000);
+   while (copies.line_count) {
+      const uint32_t page = copies.line[copies.line_head].page;
+      const uint32_t order = copies.line[copies.line_head].order;
+      CopyPage *c = &copies.pages[page];
+      if (!c->slot || c->order != order) {
+         copies.line_head = (copies.line_head + 1) % copies.line_cap;
+         copies.line_count--;
+         continue;
+      }
+      if (now - c->since_ms < 2000)
+         return UINT32_MAX;
+      const uint64_t at = copies.start + (uint64_t)page * PAGE;
+      const uint64_t entry = d->table[(at - um.space_start) / PAGE];
+      Pool *pool = entry ? map_get(&um.ids, entry >> 32) : NULL;
+      VkDeviceMemory memory = pool && !pool->card ? import_into(d, pool) : VK_NULL_HANDLE;
+      copies.line_head = (copies.line_head + 1) % copies.line_cap;
+      copies.line_count--;
+      if (c->back)
+         continue; /* on its way back already: its slot goes when it is bound */
+      const uint32_t slot = c->slot - 1;
+      if (memory)
+         binds_add(binds, at, memory, ((entry & 0xffffffffu) - 1) * PAGE);
+      else if (entry)
+         continue; /* nothing in RAM to show in its place: it stays */
+      c->slot = 0;
+      copies.live--;
+      *c = (CopyPage){0};
+      copies.moved_out++;
+      return slot;
+   }
+   return UINT32_MAX;
+}
+
+enum { COPY_COLD_MS = 5000 };
+
+/* VICTORY_UM_CARD_COPY_COLD_OUT=1 (off): copies that no draw named lately
+ * make way for new pages. Measured worse (27.8 frames a second against 30
+ * where the game stands still, the card's reads from RAM 3.0 GB/s against
+ * 1.2): of 1,239 MB of copies the draws' root views named the runs of 144 MB
+ * only, so most of what the card reads there is reached another way (through
+ * tables), and "not named" does not mean "not read". */
+static bool
+copy_cold_out_on(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *e = getenv("VICTORY_UM_CARD_COPY_COLD_OUT");
+      on = e && !strcmp(e, "1");
+   }
+   return on;
+}
+
+/* Under um.lock and copies.lock, with no slot to spare and victory's marks
+ * there: a copy that no draw named for five seconds (nor was made in them)
+ * goes back to being shown from RAM (its bind is added to `binds`) and its
+ * slot is given. UINT32_MAX: every copy looked at is in use. */
+static uint32_t
+copy_cold_out(Device *d, Binds *binds)
+{
+   if (!copies.marks || !copy_cold_out_on())
+      return UINT32_MAX;
+   const uint32_t now = (uint32_t)(now_ns() / 1000000);
+   const uint32_t pages = (uint32_t)((copies.end - copies.start) / PAGE);
+   for (uint32_t looked = 0; looked < 8192; looked++) {
+      const uint32_t page = copies.hand;
+      copies.hand = (copies.hand + 1) % pages;
+      CopyPage *c = &copies.pages[page];
+      if (!c->slot || c->back || now - c->since_ms < COPY_COLD_MS || (c->seen_ms && now - c->seen_ms < COPY_COLD_MS))
+         continue;
+      const uint64_t at = copies.start + (uint64_t)page * PAGE;
+      const uint64_t entry = d->table[(at - um.space_start) / PAGE];
+      Pool *pool = entry ? map_get(&um.ids, entry >> 32) : NULL;
+      VkDeviceMemory memory = pool && !pool->card ? import_into(d, pool) : VK_NULL_HANDLE;
+      if (entry && !memory)
+         continue;
+      if (memory)
+         binds_add(binds, at, memory, ((entry & 0xffffffffu) - 1) * PAGE);
+      const uint32_t slot = c->slot - 1;
+      const uint32_t seen = c->seen_ms;
+      copies.live--;
+      *c = (CopyPage){.seen_ms = seen};
+      copies.moved_out++;
+      return slot;
+   }
+   return UINT32_MAX;
+}
+
+/* Under um.lock, as the page at `at` is about to be bound to `pool`'s page
+ * (`*memory` its import into `d`): the card memory and offset to bind in its
+ * place, if the page gets (or has) a copy on the card. The copy command is
+ * gathered: copy_jobs_send before the binds go. */
+static void
+copy_bind(Device *d, uint64_t at, Pool *pool, VkDeviceMemory *memory, uint64_t *offset, Binds *binds)
+{
+   if (!copies_on() || at < copies.start || at >= copies.end)
+      return;
+   if (copies.device && copies.device != d)
+      return;
+   pthread_mutex_lock(&copies.lock);
+   CopyPage *c = &copies.pages[(at - copies.start) / PAGE];
+   if (pool->card || !copy_functions(d)) {
+      copy_let_go(c);
+      *c = (CopyPage){0};
+      pthread_mutex_unlock(&copies.lock);
+      return;
+   }
+   if (!pool->view) {
+      void *view = mmap(NULL, pool->size, PROT_READ, MAP_SHARED, pool->fd, 0);
+      if (view == MAP_FAILED) {
+         pthread_mutex_unlock(&copies.lock);
+         return;
+      }
+      pool->view = view;
+   }
+   if (!pool->source) {
+      VkBufferCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = pool->size,
+         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      };
+      VkBuffer source = VK_NULL_HANDLE;
+      if (d->CreateBuffer(d->device, &info, NULL, &source) || d->BindBufferMemory(d->device, source, *memory, 0)) {
+         if (source)
+            d->DestroyBuffer(d->device, source, NULL);
+         say(1, "card copies: pool %u is not read by the card's own copies (no buffer over it)", pool->id);
+         pthread_mutex_unlock(&copies.lock);
+         return;
+      }
+      pool->source = source;
+   }
+   const uint8_t *from = (const uint8_t *)pool->view + *offset;
+   if (c->back && c->from == from) {
+      /* written every frame: from RAM, as before */
+      copy_let_go(c);
+      pthread_mutex_unlock(&copies.lock);
+      return;
+   }
+   if (!c->slot) {
+      uint32_t slot = copy_slot_take(d);
+      /* VICTORY_UM_CARD_COPY_OLDEST_OUT=1 (off): the oldest copy makes way.
+       * Measured worse where the game stands still (27 frames a second
+       * against 30): the first pages copied are the scene's own. */
+      static int oldest_out = -1;
+      if (oldest_out < 0) {
+         const char *e = getenv("VICTORY_UM_CARD_COPY_OLDEST_OUT");
+         oldest_out = e && !strcmp(e, "1");
+      }
+      if (slot == UINT32_MAX && oldest_out)
+         slot = copy_oldest_out(d, binds);
+      if (slot == UINT32_MAX)
+         slot = copy_cold_out(d, binds);
+      if (slot == UINT32_MAX) {
+         copies.full++;
+         const uint32_t seen = c->seen_ms, asked = c->asked_ms;
+         *c = (CopyPage){.seen_ms = seen, .asked_ms = asked};
+         pthread_mutex_unlock(&copies.lock);
+         return;
+      }
+      c->slot = slot + 1;
+      copies.live++;
+      copies.device = d;
+   }
+   c->pool = pool->id;
+   c->from = from;
+   c->source = pool->source;
+   c->source_at = *offset;
+   c->back = 0;
+   c->changes = 0;
+   c->quiet = 0;
+   c->order = ++copies.order;
+   c->since_ms = (uint32_t)(now_ns() / 1000000);
+   copy_line_add((uint32_t)((at - copies.start) / PAGE), c->order);
+   /* (No checksum here: a streaming title maps thousands of pages in one
+    * flush, which every submission waits for; 15 us a page.) */
+   c->sum = 0;
+   c->fresh = 1;
+   copy_job(c);
+   copies.made++;
+   *memory = copies.slabs[(c->slot - 1) / COPY_SLAB_PAGES];
+   *offset = (uint64_t)((c->slot - 1) % COPY_SLAB_PAGES) * PAGE;
+   if (!copies.thread) {
+      pthread_t t;
+      if (!pthread_create(&t, NULL, copier, NULL)) {
+         pthread_detach(t);
+         copies.thread = true;
+      }
+   }
+   pthread_mutex_unlock(&copies.lock);
+}
+
+/* Under um.lock: what copy_bind gathered goes to the card, ahead of the binds. */
+static void
+copies_flush(void)
+{
+   if (copies.most_mb <= 0)
+      return;
+   pthread_mutex_lock(&copies.lock);
+   copy_jobs_send();
+   pthread_mutex_unlock(&copies.lock);
+}
+
+/* Under um.lock: the page at `at` is no longer bound. */
+static void
+copy_unbound(uint64_t at)
+{
+   if (copies.most_mb <= 0 || at < copies.start || at >= copies.end)
+      return;
+   pthread_mutex_lock(&copies.lock);
+   CopyPage *c = &copies.pages[(at - copies.start) / PAGE];
+   copy_let_go(c);
+   *c = (CopyPage){0};
+   pthread_mutex_unlock(&copies.lock);
+}
+
+/* Under um.lock: a pool goes. Its pages' copies go, the buffer over it (once
+ * the card has run the copies sent) and the layer's view. */
+static void
+copies_pool_gone(Pool *pool)
+{
+   if (copies.most_mb <= 0)
+      return;
+   pthread_mutex_lock(&copies.lock);
+   const uint64_t pages = (copies.end - copies.start) / PAGE;
+   for (uint64_t i = 0; i < pages; i++) {
+      CopyPage *c = &copies.pages[i];
+      if ((c->slot || c->back) && c->pool == pool->id) {
+         copy_let_go(c);
+         *c = (CopyPage){0};
+      }
+   }
+   size_t kept = 0;
+   for (size_t i = 0; i < copies.job_count; i++)
+      if (copies.jobs[i].from != pool->source)
+         copies.jobs[kept++] = copies.jobs[i];
+   copies.job_count = kept;
+   if (pool->source && copies.device) {
+      Device *d = copies.device;
+      pthread_mutex_lock(&d->bind_lock);
+      d->QueueWaitIdle(d->bind_queue);
+      d->DestroyBuffer(d->device, pool->source, NULL);
+      pthread_mutex_unlock(&d->bind_lock);
+      pool->source = VK_NULL_HANDLE;
+   }
+   if (pool->view) {
+      munmap(pool->view, pool->size);
+      pool->view = NULL;
+   }
+   pthread_mutex_unlock(&copies.lock);
+}
+
+/* The copies' thread: every copied page compared with what was copied, and
+ * copied again where the title wrote it. */
+static void *
+copier(void *unused)
+{
+   (void)unused;
+   enum { BATCH = 32 };
+   const uint64_t pages = (copies.end - copies.start) / PAGE;
+   int64_t said = now_ns();
+   uint64_t *back = NULL;
+   size_t back_count = 0, back_cap = 0;
+   for (;;) {
+      const int64_t t0 = now_ns();
+      uint64_t live = 0;
+      /* What victory's draws named since the last pass: the mapped runs
+       * those pages lie in are seen now; pages of them without a copy are
+       * bound anew, which gives them one if there is room or a copy that
+       * nothing names. */
+      if (copies.marks) {
+         pthread_mutex_lock(&um.lock);
+         pthread_mutex_lock(&copies.lock);
+         const uint32_t now = (uint32_t)(now_ns() / 1000000) | 1;
+         Device *d = copies.device;
+         bool live_device = false;
+         for (uint32_t u = 0; u < um.user_count; u++)
+            live_device |= um.users[u] == d;
+         uint32_t asked = 0;
+         uint64_t run_end = 0;
+         /* No more pages are asked for than can get a copy (a slot to spare,
+          * one more block of the card's memory, or a copy nothing names): a
+          * page bound anew for nothing is a rebind over RAM, 0.16 ms each. */
+         uint64_t room = copies.spare_count;
+         if (!copies.refused_at && (uint64_t)(copies.slab_count + 1) * COPY_SLAB_PAGES * PAGE <= (uint64_t)copies.most_mb << 20)
+            room += COPY_SLAB_PAGES;
+         for (uint64_t i = 0; copy_cold_out_on() && i < pages && room < 2048; i++) {
+            const CopyPage *c = &copies.pages[i];
+            room += c->slot && !c->back && now - c->since_ms >= COPY_COLD_MS &&
+                    (!c->seen_ms || now - c->seen_ms >= COPY_COLD_MS);
+         }
+         for (uint64_t i = 0; i < pages; i++) {
+            const uint64_t at = copies.start + i * PAGE;
+            const uint64_t m = at / PAGE;
+            if (m >= copies.mark_pages || !copies.marks[m])
+               continue;
+            copies.marks[m] = 0;
+            if (at < run_end)
+               continue; /* its run was taken with an earlier mark */
+            size_t a = alias_first(at);
+            if (a >= um.alias_count || um.aliases[a].start > at || um.aliases[a].start + um.aliases[a].size <= at)
+               continue;
+            const uint64_t from = um.aliases[a].start > copies.start ? um.aliases[a].start : copies.start;
+            uint64_t to = um.aliases[a].start + um.aliases[a].size;
+            if (to > copies.end)
+               to = copies.end;
+            run_end = to;
+            for (uint64_t p = from & ~(PAGE - 1); p < to; p += PAGE) {
+               CopyPage *c = &copies.pages[(p - copies.start) / PAGE];
+               c->seen_ms = now;
+               copies.seen_pages++;
+               if (c->slot || c->back || !live_device || !d->table || asked >= room ||
+                   (c->asked_ms && now - c->asked_ms < 3000))
+                  continue;
+               const uint64_t entry = d->table[(p - um.space_start) / PAGE];
+               Pool *pool = entry ? map_get(&um.ids, entry >> 32) : NULL;
+               if (!pool || pool->card)
+                  continue;
+               /* (only if a slot can be had: one free, or a copy nothing names) */
+               c->asked_ms = now;
+               d->table[(p - um.space_start) / PAGE] = 0;
+               dirty(p, p + PAGE);
+               asked++;
+               copies.asked++;
+            }
+         }
+         pthread_mutex_unlock(&copies.lock);
+         pthread_mutex_unlock(&um.lock);
+      }
+      for (uint64_t first = 0; first < pages;) {
+         pthread_mutex_lock(&copies.lock);
+         uint32_t looked = 0;
+         for (; first < pages && looked < BATCH; first++) {
+            CopyPage *c = &copies.pages[first];
+            if (!c->slot || c->back)
+               continue;
+            live++;
+            /* a page found as it was 16 passes in a row: every eighth pass */
+            if (c->quiet >= 16 && ((copies.pass + first) & 7))
+               continue;
+            looked++;
+            const uint64_t sum = copy_sum(c->from);
+            if (c->fresh) {
+               /* what the card copied may be older than this checksum by a
+                * write: copied once more, so that the two agree */
+               c->fresh = 0;
+               c->sum = sum;
+               copy_job(c);
+               continue;
+            }
+            if (sum == c->sum) {
+               c->changes = 0;
+               if (c->quiet < 255)
+                  c->quiet++;
+               continue;
+            }
+            c->quiet = 0;
+            if (++c->changes >= COPY_CHANGES_MOST) {
+               /* its slot is kept until the card is shown the page in RAM again */
+               c->back = 1;
+               copies.back++;
+               if (back_count == back_cap) {
+                  back_cap = back_cap ? back_cap * 2 : 256;
+                  back = realloc(back, back_cap * sizeof(*back));
+               }
+               back[back_count++] = copies.start + first * PAGE;
+               continue;
+            }
+            copy_job(c);
+            c->sum = sum;
+            copies.again++;
+         }
+         /* (sent with the lock held: a pool's buffer does not go meanwhile) */
+         copy_jobs_send();
+         pthread_mutex_unlock(&copies.lock);
+         if (looked)
+            usleep(50);
+      }
+      if (back_count) {
+         pthread_mutex_lock(&um.lock);
+         Device *d = copies.device;
+         bool live_device = false;
+         for (uint32_t u = 0; u < um.user_count; u++)
+            live_device |= um.users[u] == d;
+         if (live_device && d->table) {
+            for (size_t i = 0; i < back_count; i++) {
+               d->table[(back[i] - um.space_start) / PAGE] = 0;
+               dirty(back[i], back[i] + PAGE);
+            }
+         }
+         pthread_mutex_unlock(&um.lock);
+         back_count = 0;
+      }
+      const int64_t took = now_ns() - t0;
+      copies.pass++;
+      copies.passes++;
+      copies.pass_ns += took;
+      if (now_ns() - said > 10000000000ll) {
+         said = now_ns();
+         /* how much of the copies the draws named in the last five seconds */
+         uint64_t warm = 0;
+         const uint32_t now = (uint32_t)(now_ns() / 1000000);
+         pthread_mutex_lock(&copies.lock);
+         for (uint64_t i = 0; i < pages; i++)
+            warm += copies.pages[i].slot && copies.pages[i].seen_ms && now - copies.pages[i].seen_ms < COPY_COLD_MS;
+         pthread_mutex_unlock(&copies.lock);
+         say(1, "card copies: %llu MB of pages on the card (%llu MB held; %llu MB of them named by draws in the last 5 s%s), %llu copies made, %llu copied again, %llu back in RAM for good, %llu made way, %llu asked for after a draw named them, %llu found no room; a pass over %llu MB takes %.1f ms",
+             (unsigned long long)(copies.live * PAGE >> 20),
+             (unsigned long long)((uint64_t)copies.slab_count * COPY_SLAB_PAGES * PAGE >> 20),
+             (unsigned long long)(warm * PAGE >> 20), copies.marks ? "" : ", no marks from victory",
+             (unsigned long long)copies.made,
+             (unsigned long long)copies.again, (unsigned long long)copies.back, (unsigned long long)copies.moved_out,
+             (unsigned long long)copies.asked,
+             (unsigned long long)copies.full, (unsigned long long)(live * PAGE >> 20),
+             copies.passes ? copies.pass_ns / 1e6 / copies.passes : 0.0);
+         copies.passes = 0;
+         copies.pass_ns = 0;
+      }
+      const int64_t rest = (int64_t)copies.scan_ms * 1000000ll - took;
+      if (rest > 0)
+         usleep((useconds_t)(rest / 1000));
+   }
+   return NULL;
+}
+
 static void
 flush(Device *d)
 {
@@ -1387,13 +2248,16 @@ flush(Device *d)
             }
          }
          *slot = want;
-         binds_add(&binds, at, memory, ((want & 0xffffffffu) - 1) * PAGE);
+         uint64_t offset = ((want & 0xffffffffu) - 1) * PAGE;
+         copy_bind(d, at, pool, &memory, &offset, &binds);
+         binds_add(&binds, at, memory, offset);
          um.counts[C_BINDS]++;
       }
       if (end > done)
          done = end;
    }
    d->dirty_count = 0;
+   copies_flush();
    send_binds_after(d, d->windows, d->window_count, &binds, after_unbound);
    free(binds.v);
    const uint64_t took = now_ns() - t0;
@@ -1539,6 +2403,7 @@ release_unbinds(void)
                values[u] = ++d->unbound_value;
             d->table[idx] = 0;
             d->unbinding[idx] = (uint32_t)values[u];
+            copy_unbound(p);
             binds_add(&lists[u], p, VK_NULL_HANDLE, 0);
             um.counts[C_EARLY_PAGES]++;
             pages++;
@@ -2336,6 +3201,7 @@ layer_FreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallb
          }
       }
       pool_unbind(p);
+      copies_pool_gone(p);
       um.counts[C_FREES]++;
    }
    pthread_mutex_unlock(&um.lock);
@@ -2389,6 +3255,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL
 layer_MapMemory2(VkDevice device, const VkMemoryMapInfo *info, void **data)
 {
    Device *d = device_of(device);
+   const MarksInfo *marks = find(info->pNext, STYPE_MEMORY_MARKS_INFO);
+   if (marks) {
+      pthread_mutex_lock(&copies.lock);
+      copies.marks = marks->marks;
+      copies.mark_pages = marks->pages;
+      pthread_mutex_unlock(&copies.lock);
+      if (data)
+         *data = marks->marks;
+      return VK_SUCCESS;
+   }
    const AliasInfo *alias = find(info->pNext, STYPE_MEMORY_ALIAS_INFO);
    if (alias && d->um)
       return alias_call(d, info->memory, info->offset, info->size, alias, data);

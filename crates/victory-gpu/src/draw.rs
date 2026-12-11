@@ -1328,6 +1328,7 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
+        crate::heat::mark(address);
         crate::heat::note(crate::heat::VIEW, address, 0);
         crate::um::cpu_ask(address, 1, "recorded root CBV/SRV/UAV");
         set(self.roots(compute), slot, Root::View(address));

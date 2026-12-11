@@ -90,6 +90,11 @@ Less than half the pixels gave 1.8 fps: the frame is not held by its pixels
 (see `nvidia/README.md`, "What holds the frame with ray tracing off"), so DLSS
 buys resolution at the same frame rate rather than frame rate.
 
+What holds it is the card's reads of title memory from RAM. With card copies
+of that memory (`VICTORY_UM_CARD_COPY_MB`, [CARD-COPIES.md](CARD-COPIES.md))
+the same spot runs at the title's 30 fps cap with `VICTORY_DLSS=ultra` and at
+27.8 fps with `performance`.
+
 ## Known limits
 
 - A DLSS feature that is replaced (the title changed its sizes) is released

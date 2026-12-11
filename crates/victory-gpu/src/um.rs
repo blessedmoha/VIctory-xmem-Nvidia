@@ -27,6 +27,8 @@ const EXPORT_MEMORY_ALLOCATE_INFO: u32 = 1_000_072_002;
 const MEMORY_MAP_INFO: u32 = 1_000_271_000;
 const MEMORY_UNMAP_INFO: u32 = 1_000_271_001;
 const MEMORY_ALIAS_INFO_RADV: u32 = 1_000_999_001;
+/// NVIDIA's layer alone: where the marks of root views are (`heat::marks`).
+const MEMORY_MARKS_INFO_VICTORY: u32 = 1_000_999_002;
 const API_1_4: u32 = (1 << 22) | (4 << 12);
 const OPAQUE_WIN32: u32 = 2;
 const DEVICE_LOCAL: u32 = 1;
@@ -697,6 +699,9 @@ fn load() -> Option<Um> {
         );
         return None;
     }
+    if vendor == NVIDIA {
+        um.share_marks();
+    }
     tracing::info!(
         ram,
         vram = ?vram.map(|(kind, _)| kind),
@@ -789,6 +794,36 @@ impl Um {
 
     fn show_card(&self, memory: u64, len: usize, at: usize) -> bool {
         self.show_as(memory, 0, len, at, 0)
+    }
+
+    /// Tells NVIDIA's layer where the marks of root views are: one byte a
+    /// 64 KiB page of title memory, which it reads and clears.
+    fn share_marks(&self) {
+        #[repr(C)]
+        struct MarksInfo {
+            kind: u32,
+            next: *const c_void,
+            marks: *const u8,
+            pages: u64,
+        }
+        let (marks, pages) = crate::heat::marks();
+        let shared = MarksInfo {
+            kind: MEMORY_MARKS_INFO_VICTORY,
+            next: std::ptr::null(),
+            marks,
+            pages,
+        };
+        let info = MapInfo {
+            kind: MEMORY_MAP_INFO,
+            next: (&raw const shared).cast(),
+            flags: 0,
+            memory: self.anchor,
+            offset: 0,
+            size: 0,
+        };
+        let mut out = std::ptr::null_mut();
+        // SAFETY: the layer takes the call for the structure it knows and maps nothing.
+        unsafe { (self.map2)(self.device, &info, &mut out) };
     }
 
     fn reveal(&self, at: usize, len: usize) -> bool {
