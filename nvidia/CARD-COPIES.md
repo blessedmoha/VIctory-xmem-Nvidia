@@ -97,11 +97,22 @@ instead of waiting.
   1,239 MB of copies, so most of what the card reads is reached another way.
   A better signal (the buffers in the draws' tables) would let fewer MB do.
 
+## Do not point the window elsewhere
+
+`VICTORY_UM_CARD_COPY_AT=100400000-1b0400000` (the title's committed graphics
+memory, which it commits and frees all the time) froze the whole machine,
+twice, about 100 s into the run, with nothing in the kernel log; it had to be
+reset both times (2026-12-11, 05:00 and 07:49). Not looked into. That memory
+is made of many pools that come and go, so the layer's handling of a pool
+that goes while it has copies ran there and nowhere else; the default window
+is one pool that lives as long as the game. Until that is understood: the
+default window only.
+
 ## Other switches
 
 | Switch | What it does |
 |---|---|
-| `VICTORY_UM_CARD_COPY_AT=<start>-<end>` | The window, in hex (default `e40000000-1000000000`). |
+| `VICTORY_UM_CARD_COPY_AT=<start>-<end>` | The window, in hex (default `e40000000-1000000000`). Leave it: see above. |
 | `VICTORY_UM_CARD_COPY_KEEP_MB=<MB>` | Of the card's budget left alone (384). |
 | `VICTORY_UM_CARD_COPY_SCAN_MS=<ms>` | How often the copies are compared (200). |
 | `VICTORY_HEAT_LOG=1` | A diagnosis: which regions of title memory the draws name, and how the title's physical pages are mapped (every 10 s in the log). |
