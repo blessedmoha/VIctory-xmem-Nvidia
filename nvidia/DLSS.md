@@ -95,6 +95,23 @@ of that memory (`VICTORY_UM_CARD_COPY_MB`, [CARD-COPIES.md](CARD-COPIES.md))
 the same spot runs at the title's 30 fps cap with `VICTORY_DLSS=ultra` and at
 27.8 fps with `performance`.
 
+## Measured on driver 615.71.09, with a desktop in use (2026-12-11)
+
+The same machine after going back to 615 (for the mouths), the desktop awake
+and holding ~1.2 GB of the card, card copies at 1,792 MB (1.2-1.4 GB of them
+got room), 2560x1440 output, a saved spot of ~6,300 draws a frame:
+
+| `VICTORY_DLSS` | Render size | fps (median of 60 s) |
+|---|---|---|
+| `ultra` | 853x480 | 25.3-26.0 (27.7-28.0 in the owner's own session) |
+| `performance` | 1280x720 | 21.5-21.6 |
+| `quality` | 1706x960 | 17.6 |
+
+A smaller texture pool (`VICTORY_TEXTURE_POOL_MB=1024`) with more room for
+copies changed nothing here (25.7 and 21.5). After a driver change the first
+play runs compile for ~25 minutes (the driver's own cache is per driver
+version): objects are missing and trees flicker until it is done.
+
 ## Known limits
 
 - A DLSS feature that is replaced (the title changed its sizes) is released
