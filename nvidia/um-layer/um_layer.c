@@ -1427,6 +1427,11 @@ static struct {
    uint8_t *marks;
    uint64_t mark_pages;
    uint32_t hand;
+   /* The last block of the copies' memory is being given back to the card
+    * (its budget ran short): no slot is taken from it, and it is freed once
+    * none of its pages is shown from it. */
+   bool leaving;
+   uint64_t given_back;
    /* The copies in the order they were made (page index and its order then;
     * an entry whose page has another order since is skipped), for
     * VICTORY_UM_CARD_COPY_OLDEST_OUT. */
@@ -1562,6 +1567,9 @@ copy_slot_take(Device *d)
 {
    if (copies.spare_count)
       return copies.spare[--copies.spare_count];
+   /* (none more while the card is short of memory) */
+   if (copies.leaving)
+      return UINT32_MAX;
    if ((uint64_t)(copies.slab_count + 1) * COPY_SLAB_PAGES * PAGE > (uint64_t)copies.most_mb << 20)
       return UINT32_MAX;
    /* (asked again two seconds after the card had none to give) */
@@ -1629,13 +1637,78 @@ copy_let_go(CopyPage *c)
 {
    if (!c->slot)
       return;
-   if (copies.spare_count == copies.spare_cap) {
-      copies.spare_cap = copies.spare_cap ? copies.spare_cap * 2 : COPY_SLAB_PAGES;
-      copies.spare = realloc(copies.spare, copies.spare_cap * sizeof(*copies.spare));
+   const bool of_leaving = copies.leaving && (c->slot - 1) / COPY_SLAB_PAGES == copies.slab_count - 1;
+   if (!of_leaving) {
+      if (copies.spare_count == copies.spare_cap) {
+         copies.spare_cap = copies.spare_cap ? copies.spare_cap * 2 : COPY_SLAB_PAGES;
+         copies.spare = realloc(copies.spare, copies.spare_cap * sizeof(*copies.spare));
+      }
+      copies.spare[copies.spare_count++] = c->slot - 1;
    }
-   copies.spare[copies.spare_count++] = c->slot - 1;
    c->slot = 0;
    copies.live--;
+}
+
+/* Under um.lock and copies.lock, from the copies' thread: with less of the
+ * card's budget free than a third of what is left alone, the last block of
+ * the copies goes back to the card. Its pages are shown from RAM again (bound
+ * anew at the next flush, as pages written every frame are), and once none is
+ * shown from it the block is freed when the card has run what was sent. */
+static void
+copies_give_back(Device *d)
+{
+   if (!copies.slab_count)
+      return;
+   const uint32_t last = copies.slab_count - 1;
+   const uint64_t pages = (copies.end - copies.start) / PAGE;
+   if (!copies.leaving) {
+      if (copy_budget_left(d) >= copies.keep_mb / 3)
+         return;
+      copies.leaving = true;
+      /* its spare slots are not given out any more */
+      uint32_t kept = 0;
+      for (uint32_t i = 0; i < copies.spare_count; i++)
+         if (copies.spare[i] / COPY_SLAB_PAGES != last)
+            copies.spare[kept++] = copies.spare[i];
+      copies.spare_count = kept;
+      uint32_t sent_back = 0;
+      for (uint64_t i = 0; i < pages; i++) {
+         CopyPage *c = &copies.pages[i];
+         if (!c->slot || (c->slot - 1) / COPY_SLAB_PAGES != last || c->back)
+            continue;
+         c->back = 1;
+         const uint64_t at = copies.start + i * PAGE;
+         d->table[(at - um.space_start) / PAGE] = 0;
+         dirty(at, at + PAGE);
+         sent_back++;
+      }
+      say(1, "card copies: the card's budget is short (%lld MB free): the last 64 MB of copies go back, %u pages shown from RAM again",
+          (long long)copy_budget_left(d), sent_back);
+      return;
+   }
+   for (uint64_t i = 0; i < pages; i++)
+      if (copies.pages[i].slot && (copies.pages[i].slot - 1) / COPY_SLAB_PAGES == last)
+         return; /* some page is still shown from it */
+   /* freed when every queue has run what it was sent until now */
+   if (d->free_count == d->free_cap) {
+      d->free_cap = d->free_cap ? d->free_cap * 2 : 16;
+      d->frees = realloc(d->frees, d->free_cap * sizeof(*d->frees));
+   }
+   Free f = {.memory = copies.slabs[last], .queues = d->queue_count, .unbound = d->unbound_value};
+   f.values = calloc(d->queue_count ? d->queue_count : 1, sizeof(uint64_t));
+   for (uint32_t q = 0; q < d->queue_count; q++)
+      f.values[q] = d->queues[q].value;
+   d->frees[d->free_count++] = f;
+   /* (the buffer over it is not used again; destroyed here, its memory after) */
+   pthread_mutex_lock(&d->bind_lock);
+   d->QueueWaitIdle(d->bind_queue);
+   d->DestroyBuffer(d->device, copies.slab_buffers[last], NULL);
+   pthread_mutex_unlock(&d->bind_lock);
+   copies.slab_count--;
+   copies.leaving = false;
+   copies.given_back++;
+   /* asked for again only when the budget has room, and not at once */
+   copies.refused_at = now_ns();
 }
 
 /* Under copies.lock: the page's copy is to be filled (again) by the card. */
@@ -1970,6 +2043,25 @@ copy_bind(Device *d, uint64_t at, Pool *pool, VkDeviceMemory *memory, uint64_t *
    pthread_mutex_unlock(&copies.lock);
 }
 
+/* Under um.lock, in a flush: nothing is mapped at `at` any more, and its copy
+ * was to go back (written every frame, or its block is leaving). True: the
+ * copy is let go and the page is to be taken off the card. */
+static bool
+copy_back_unmapped(uint64_t at)
+{
+   if (copies.most_mb <= 0 || at < copies.start || at >= copies.end)
+      return false;
+   pthread_mutex_lock(&copies.lock);
+   CopyPage *c = &copies.pages[(at - copies.start) / PAGE];
+   const bool goes = c->slot && c->back;
+   if (goes) {
+      copy_let_go(c);
+      *c = (CopyPage){0};
+   }
+   pthread_mutex_unlock(&copies.lock);
+   return goes;
+}
+
 /* Under um.lock: what copy_bind gathered goes to the card, ahead of the binds. */
 static void
 copies_flush(void)
@@ -2156,7 +2248,7 @@ copier(void *unused)
          if (looked)
             usleep(50);
       }
-      if (back_count) {
+      {
          pthread_mutex_lock(&um.lock);
          Device *d = copies.device;
          bool live_device = false;
@@ -2167,6 +2259,9 @@ copier(void *unused)
                d->table[(back[i] - um.space_start) / PAGE] = 0;
                dirty(back[i], back[i] + PAGE);
             }
+            pthread_mutex_lock(&copies.lock);
+            copies_give_back(d);
+            pthread_mutex_unlock(&copies.lock);
          }
          pthread_mutex_unlock(&um.lock);
          back_count = 0;
@@ -2184,14 +2279,15 @@ copier(void *unused)
          for (uint64_t i = 0; i < pages; i++)
             warm += copies.pages[i].slot && copies.pages[i].seen_ms && now - copies.pages[i].seen_ms < COPY_COLD_MS;
          pthread_mutex_unlock(&copies.lock);
-         say(1, "card copies: %llu MB of pages on the card (%llu MB held; %llu MB of them named by draws in the last 5 s%s), %llu copies made, %llu copied again, %llu back in RAM for good, %llu made way, %llu asked for after a draw named them, %llu found no room; a pass over %llu MB takes %.1f ms",
+         say(1, "card copies: %llu MB of pages on the card (%llu MB held; %llu MB of them named by draws in the last 5 s%s), %llu copies made, %llu copied again, %llu back in RAM for good, %llu made way, %llu asked for after a draw named them, %llu found no room, %llu blocks given back; a pass over %llu MB takes %.1f ms",
              (unsigned long long)(copies.live * PAGE >> 20),
              (unsigned long long)((uint64_t)copies.slab_count * COPY_SLAB_PAGES * PAGE >> 20),
              (unsigned long long)(warm * PAGE >> 20), copies.marks ? "" : ", no marks from victory",
              (unsigned long long)copies.made,
              (unsigned long long)copies.again, (unsigned long long)copies.back, (unsigned long long)copies.moved_out,
              (unsigned long long)copies.asked,
-             (unsigned long long)copies.full, (unsigned long long)(live * PAGE >> 20),
+             (unsigned long long)copies.full, (unsigned long long)copies.given_back,
+             (unsigned long long)(live * PAGE >> 20),
              copies.passes ? copies.pass_ns / 1e6 / copies.passes : 0.0);
          copies.passes = 0;
          copies.pass_ns = 0;
@@ -2227,6 +2323,10 @@ flush(Device *d)
       for (uint64_t at = start; at < end; at += PAGE) {
          const uint64_t want = page_wanted(at);
          uint64_t *slot = &d->table[(at - um.space_start) / PAGE];
+         if (!want && !*slot && copy_back_unmapped(at)) {
+            binds_add(&binds, at, VK_NULL_HANDLE, 0);
+            continue;
+         }
          if (!want || want == *slot)
             continue;
          if (*slot) {

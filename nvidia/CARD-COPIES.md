@@ -42,7 +42,11 @@ to the card from copies in the card's own memory, up to so many MB.
 - First come, first served: when the copies are full, pages mapped later are
   shown from RAM as before. Copies go when the title unmaps their pages.
 - The card's budget is asked before each 64 MB more, and
-  `VICTORY_UM_CARD_COPY_KEEP_MB` (384) of it is left alone.
+  `VICTORY_UM_CARD_COPY_KEEP_MB` (384) of it is left alone. When less than a
+  third of that is free later (other things grew), the copies give their last
+  64 MB back: its pages are shown from RAM again and the block is freed.
+  Tested with a reserve of 1,200 MB while driving: 3 blocks went back, the
+  budget kept ~450 MB free, nothing went wrong.
 
 Limits, known:
 
@@ -64,10 +68,20 @@ Limits, known:
 | DLSS performance, 1,792 MB of copies | 1.4 GB/s | 27.8 |
 | 1920x1080 output, performance (960x540), 960 MB of copies | 2.3 GB/s | 30.0 |
 
-Four minutes of play from that spot (DLSS ultra, 1,792 MB): 44 of 47
-five-second samples at 30.0, the rest 17.6-27.4 in the first 15 s. A heavier
-drive with 1,280 MB of copies (7,400 draws a frame on average): 27.8 fps
-where it was 20-22.
+By how much the scene draws (DLSS ultra, 1,792 MB of copies, five-second
+samples while playing from that spot):
+
+| Draws a frame | fps with copies | before (fit over two drives) |
+|---|---|---|
+| 3,000-6,000 (on foot, side streets) | 30.0 (44 of 47 samples in one run) | 22-30 |
+| 6,000-8,000 | 27-30 | 19.5-22 |
+| 8,000-10,000 (open roads) | 20-27, median ~25 | 17-19.5 |
+| 10,000-14,000 | 22-24 | 13-17 |
+
+Every 30-60 s of driving one sample falls to 13-19 while new streets stream
+in; that was so before too. On open roads the copies are full (first come,
+first served) and the card's budget is at its end, so heavy driving is not at
+30 yet.
 
 With the copies the render size matters again, since the card now works
 instead of waiting.
