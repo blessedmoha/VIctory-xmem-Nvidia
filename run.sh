@@ -155,7 +155,9 @@ cd "$root"
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used); if [ "${WARM_AGAIN:-0}" = 1 ]; then args+=(--again); fi
-    if [ -n "${WARM_LIMIT:-}" ]; then args+=(--limit "$WARM_LIMIT"); fi;;
+    if [ -n "${WARM_LIMIT:-}" ]; then args+=(--limit "$WARM_LIMIT"); fi
+    # WARM_JOBS=<n>: compiler processes (two thirds of the processor's threads without it).
+    if [ -n "${WARM_JOBS:-}" ]; then args+=(--jobs "$WARM_JOBS"); fi;;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
 unit=um-$mode-$$
